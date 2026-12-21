@@ -1,0 +1,320 @@
+{
+  "id": "ibm",
+  "version": "1.1.0",
+  "licence": "PoolFuse Relay Pack Licence 1.0: for use only with a relay connected to a PoolFuse account; no redistribution",
+  "policy": {
+    "read": [
+      "/v1/instance/profiles",
+      "/v1/images",
+      "/v1/images/[a-z0-9]{1,8}-[a-f0-9-]{36}",
+      "/v1/regions/us-south/zones",
+      "/v1/subnets",
+      "/v1/instances",
+      "/v1/instances/[0-9a-z][0-9a-z_-]{0,63}",
+      "/v1/floating_ips",
+      "/v1/instances/[0-9a-z][0-9a-z_-]{0,63}/volume_attachments",
+      "/v1/keys"
+    ],
+    "volumeCreate": [],
+    "serverAction": [
+      {
+        "command": "start",
+        "class": "power"
+      },
+      {
+        "command": "stop",
+        "class": "power"
+      },
+      {
+        "command": "reboot",
+        "class": "power"
+      }
+    ],
+    "create": [
+      "/name",
+      "/profile/name",
+      "/image/id",
+      "/zone/name",
+      "/primary_network_interface/subnet/id",
+      "/boot_volume_attachment/delete_volume_on_instance_delete",
+      "/boot_volume_attachment/volume/name",
+      "/boot_volume_attachment/volume/profile/name",
+      "/metadata_service/enabled",
+      "/user_data"
+    ]
+  },
+  "endpoint": {
+    "origin": "https://api.ibm.invalid",
+    "minimumLeaseVersion": "2.3.0",
+    "auth": {
+      "kind": "apikey-exchange",
+      "tokenUrl": "https://iam.ibm.invalid/identity/token",
+      "secret": "apikey",
+      "grantType": "urn:ibm:params:oauth:grant-type:apikey",
+      "keyField": "apikey",
+      "header": "authorization",
+      "prefix": "Bearer "
+    },
+    "query": {
+      "version": "2026-11-17",
+      "generation": "2"
+    }
+  },
+  "runtime": {
+    "leaseOnly": {
+      "noQuery": [
+        "/v1/instance/profiles"
+      ],
+      "anyQuery": [
+        "/v1/instances",
+        "/v1/subnets",
+        "/v1/floating_ips",
+        "/v1/regions/us-south/zones"
+      ],
+      "sentinelPath": null,
+      "keyNameLookup": false,
+      "catalogPath": null,
+      "imagePattern": "^/v1/images$"
+    },
+    "ownershipStyle": "name",
+    "trackPrimaryIps": false,
+    "volumes": false,
+    "consoleFields": [],
+    "checkVolumeRegion": false,
+    "suppressionFingerprint": null,
+    "imageRule": "catalog-list",
+    "imagePath": "/v1/images?visibility=public&limit=100",
+    "imageIdPattern": "[a-z0-9]{1,8}-[a-f0-9-]{36}",
+    "imageRoot": "/images",
+    "imageChecks": [
+      {
+        "pointer": "/status",
+        "equals": "available"
+      },
+      {
+        "pointer": "/visibility",
+        "equals": "public"
+      },
+      {
+        "pointer": "/user_data_format",
+        "equals": "cloud_init"
+      }
+    ],
+    "imageIdField": "/id",
+    "sentinelRequired": false,
+    "accountAlias": "/v1/instances",
+    "accountPath": "/v1/instances",
+    "metricsPath": null,
+    "dependencyPattern": "/v1/(?:floating_ips|instances)(?:/[0-9a-z][0-9a-z_-]{0,63})?",
+    "resources": [
+      {
+        "kind": "servers",
+        "route": "/v1/instances",
+        "collection": "/instances",
+        "response": "/instances",
+        "rowId": "/id",
+        "operations": [
+          "list",
+          "read"
+        ]
+      },
+      {
+        "kind": "floating_ips",
+        "route": "/v1/floating_ips",
+        "collection": "/floating_ips",
+        "response": "/floating_ips",
+        "rowId": "/id",
+        "operations": [
+          "list"
+        ]
+      }
+    ],
+    "dependencies": [
+      {
+        "kind": "floating_ips",
+        "requireMarker": true,
+        "matches": [
+          {
+            "strategy": "field",
+            "field": "/target/id"
+          }
+        ]
+      }
+    ]
+  },
+  "rules": {
+    "serverPath": "/v1/instances",
+    "keyPath": "/v1/keys",
+    "volumePath": "/v1/instances",
+    "snapshotPath": "/v1/instances/",
+    "volumeId": "uuid",
+    "actionStyle": "body",
+    "ownerKey": null,
+    "ownerPattern": "mcbp-[a-f0-9]{64}",
+    "planField": "/profile/name",
+    "regionField": "/zone/name",
+    "imageField": "/image/id",
+    "backupsField": "/boot_volume_attachment/delete_volume_on_instance_delete",
+    "nameField": "/name",
+    "sshKeysField": "/user_data",
+    "sshKeyKind": "none",
+    "ownershipNamePrefix": "mcbp-lease-",
+    "createTemplate": {
+      "name": "{name}",
+      "profile": {
+        "name": "{plan}"
+      },
+      "image": {
+        "id": "{image}"
+      },
+      "zone": {
+        "name": "{region}"
+      },
+      "primary_network_interface": {
+        "subnet": {
+          "id": "{networkId}"
+        }
+      },
+      "boot_volume_attachment": {
+        "delete_volume_on_instance_delete": true,
+        "volume": {
+          "name": "{name}-boot",
+          "profile": {
+            "name": "general-purpose"
+          }
+        }
+      },
+      "metadata_service": {
+        "enabled": false
+      },
+      "user_data": "{userData:base64}"
+    },
+    "ownerMarkerFormat": "mcbp-{digest}",
+    "marker": "name",
+    "markerPath": "/name",
+    "labelListPath": "/name",
+    "labelKeyField": "/name",
+    "labelValueField": "/name",
+    "createRule": "none",
+    "volumeSizeField": "/capacity",
+    "networkField": "/primary_network_interface/subnet/id",
+    "networkFields": [
+      "/primary_network_interface/subnet/id"
+    ],
+    "volumeServerField": "/target/id",
+    "actionFields": {},
+    "createRequired": [
+      {
+        "field": "/boot_volume_attachment/delete_volume_on_instance_delete",
+        "equals": true
+      },
+      {
+        "field": "/metadata_service/enabled",
+        "equals": false
+      }
+    ],
+    "defaultNetwork": {
+      "pathTemplate": "/v1/subnets",
+      "listPointer": "/subnets",
+      "idField": "/id",
+      "matchField": "/zone/name",
+      "matchEquals": "us-south-1",
+      "query": {
+        "zone": "{region}"
+      }
+    }
+  },
+  "receipt": {
+    "root": "",
+    "id": "/id",
+    "name": "/name",
+    "addresses": [
+      "/primary_network_interface/primary_ip/address"
+    ],
+    "status": "/status",
+    "ips": [
+      {
+        "pointer": "/primary_network_interface/primary_ip/address",
+        "version": "v4"
+      }
+    ]
+  },
+  "lease": {
+    "marker": "name",
+    "selector": null,
+    "selectorDelimiter": ":",
+    "serverCollection": "/instances",
+    "serverIdPattern": "[0-9a-z][0-9a-z_-]{0,63}",
+    "serverIdType": "string",
+    "rowIdField": "/id",
+    "createRoot": null,
+    "planField": "/profile/name",
+    "excludedPlanPrefix": null,
+    "pagination": {
+      "kind": "cursor-link",
+      "nextLinkPointer": "/next/href",
+      "cursorParams": [
+        "start",
+        "limit"
+      ]
+    },
+    "maxPages": 20,
+    "responseStyle": "nested"
+  },
+  "teardown": {
+    "ownership": {
+      "pathTemplate": "/v1/instances/{id}",
+      "pointer": "/name",
+      "kind": "name"
+    },
+    "retained": [
+      {
+        "kind": "floating_ip",
+        "reason": "A lease creates no floating IP and IBM keeps it billable after the instance is deleted; the teardown halts on an attached address rather than deleting a customer allocation."
+      }
+    ],
+    "steps": [
+      {
+        "method": "POST",
+        "pathTemplate": "/v1/instances/{id}/actions",
+        "body": {
+          "type": "stop"
+        },
+        "expectStatus": [
+          201,
+          202,
+          400,
+          409
+        ],
+        "waitFor": {
+          "pathTemplate": "/v1/instances/{id}",
+          "pointer": "/status",
+          "equals": "stopped",
+          "timeoutSeconds": 600,
+          "intervalSeconds": 10
+        }
+      },
+      {
+        "method": "DELETE",
+        "pathTemplate": "/v1/instances/{id}",
+        "expectStatus": [
+          202,
+          204,
+          404
+        ]
+      }
+    ],
+    "guards": [
+      {
+        "pathTemplate": "/v1/floating_ips",
+        "collectionPointer": "/floating_ips",
+        "serverIdPointer": "/target/id"
+      }
+    ],
+    "absence": {
+      "kind": "status",
+      "pathTemplate": "/v1/instances/{id}",
+      "expectStatus": 404
+    }
+  }
+}

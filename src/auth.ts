@@ -1,0 +1,920 @@
+import type { PolicyPack } from './packs/schema';
+import { md5Hex } from './md5';
+import { base64, encoder, sha256 } from './protocol';
+
+/**
+ * Provider request authorization, driven only by pack data.
+ *
+ * The families are protocols, not providers: a static header credential, a bounded
+ * request-signing template (HMAC or digest), AWS SigV4 (and its compatible variants),
+ * an OAuth JWT-bearer exchange, an OAuth client-credentials exchange and an OpenStack
+ * Keystone v3 token exchange. A provider that uses a shipped family needs a pack and
+ * no relay release.
+ *
+ * Secrets are read lazily from the relay's own configuration. They are never logged,
+ * never returned in a response, and never part of `/v1/info` or the config hash.
+ */
+
+export class ProviderAuthError extends Error {
+  constructor(readonly code: 'provider_credentials' | 'provider_auth_failed') {
+    super(code === 'provider_credentials' ? 'Missing provider credentials' : 'Provider authorization failed');
+  }
+}
+
+export type SecretEnv = {
+  /** JSON object of named secrets; the legacy single token is the `token` slot. */
+  CLOUD_API_SECRETS?: string;
+  CLOUD_API_TOKEN?: string;
+  CLOUD_API_TOKEN_STORE?: { get(): Promise<string> };
+};
+
+const secretNamePattern = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+const maxSecrets = 32;
+const maxSecretLength = 16 * 1024;
+
+/** Parse and validate the named secret map once per read; a malformed map fails closed. */
+export function parseSecrets(value: string | undefined): Record<string, string> {
+  if (value === undefined || value.trim() === '') return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new ProviderAuthError('provider_credentials');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+    throw new ProviderAuthError('provider_credentials');
+  const entries = Object.entries(parsed as Record<string, unknown>);
+  if (entries.length > maxSecrets) throw new ProviderAuthError('provider_credentials');
+  const secrets: Record<string, string> = Object.create(null);
+  for (const [name, secret] of entries) {
+    if (!secretNamePattern.test(name)) throw new ProviderAuthError('provider_credentials');
+    if (typeof secret !== 'string' || secret.length === 0 || secret.length > maxSecretLength)
+      throw new ProviderAuthError('provider_credentials');
+    secrets[name] = secret;
+  }
+  return secrets;
+}
+
+/**
+ * The named secrets this relay holds. `token` keeps accepting the 1.x `CLOUD_API_TOKEN`
+ * (inline or from the token store) so an existing relay upgrades without a config change.
+ */
+export class SecretStore {
+  private parsed: Record<string, string> | undefined;
+
+  constructor(private readonly env: SecretEnv) {}
+
+  private map() {
+    this.parsed ??= parseSecrets(this.env.CLOUD_API_SECRETS);
+    return this.parsed;
+  }
+
+  async get(name: string): Promise<string> {
+    if (!secretNamePattern.test(name)) throw new ProviderAuthError('provider_credentials');
+    const value = this.map()[name];
+    if (value !== undefined) return value;
+    if (name === 'token') {
+      const token = this.env.CLOUD_API_TOKEN_STORE
+        ? await this.env.CLOUD_API_TOKEN_STORE.get()
+        : this.env.CLOUD_API_TOKEN;
+      if (token) return token;
+    }
+    throw new ProviderAuthError('provider_credentials');
+  }
+
+  /** Secret slots a pack needs, in declaration order, for the setup screen. */
+  static names(pack: PolicyPack): string[] {
+    const auth = pack.endpoint.auth;
+    if (!auth) return ['token'];
+    if (auth.kind === 'bearer' || auth.kind === 'basic') return [auth.secret];
+    if (auth.kind === 'hmac') return [...Object.values(auth.secrets)];
+    if (auth.kind === 'sigv4')
+      return [
+        auth.accessKeyId,
+        auth.secretAccessKey,
+        ...(auth.sessionToken === null ? [] : [auth.sessionToken]),
+      ];
+    if (auth.kind === 'oauth-jwt-exchange') return [auth.serviceAccount];
+    if (auth.kind === 'oauth-client-credentials') return [auth.clientId, auth.clientSecret];
+    if (auth.kind === 'apikey-exchange') return [auth.secret];
+    return [auth.secret];
+  }
+}
+
+/** The authorization a pack declares, with legacy endpoint fields mapped to the same shape. */
+type PackAuth = NonNullable<PolicyPack['endpoint']['auth']>;
+export type AuthConfig =
+  | { kind: 'header'; header: string; prefix: string; secret: string; encode: 'raw' | 'base64' }
+  | Exclude<PackAuth, { kind: 'bearer' | 'basic' }>;
+
+export function packAuth(pack: PolicyPack): AuthConfig {
+  const auth = pack.endpoint.auth;
+  if (auth) {
+    if (auth.kind === 'bearer')
+      return { kind: 'header', header: auth.header, prefix: auth.prefix, secret: auth.secret, encode: 'raw' };
+    if (auth.kind === 'basic')
+      return { kind: 'header', header: auth.header, prefix: 'Basic ', secret: auth.secret, encode: 'base64' };
+    return auth;
+  }
+  const { authHeader, authPrefix, authStyle } = pack.endpoint;
+  if (!authHeader || authPrefix === undefined || !authStyle)
+    throw new ProviderAuthError('provider_credentials');
+  return {
+    kind: 'header',
+    header: authHeader.toLowerCase(),
+    prefix: authPrefix,
+    // The 1.x single credential slot is `token`.
+    secret: 'token',
+    encode: authStyle === 'basic' ? 'base64' : 'raw',
+  };
+}
+
+export type SignedRequest = {
+  method: string;
+  url: URL;
+  /** The exact text that will be sent as the request body; empty when there is none. */
+  body: string;
+  /** The content type the transport will send, when it sends a body. */
+  contentType: string | null;
+  /** The structured body, for a family that rewrites it into an envelope. */
+  json?: unknown;
+};
+
+/**
+ * The origins a credential exchange may reach. The deployment supplies them, never the
+ * pack: a pack that also *chose* its token or catalog host could send a customer's secret
+ * anywhere. Unset names only the relay's own provider origin.
+ */
+export type OriginPolicy = {
+  tokenOrigins: ReadonlySet<string>;
+  catalogOrigins: ReadonlySet<string>;
+};
+
+function csvOrigins(value: string | undefined): string[] {
+  if (value === undefined || value.trim() === '') return [];
+  return value.split(',').map((item) => {
+    const trimmed = item.trim();
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      throw new ProviderAuthError('provider_credentials');
+    }
+    if (url.protocol !== 'https:' || url.origin !== trimmed || url.username || url.password)
+      throw new ProviderAuthError('provider_credentials');
+    return url.origin;
+  });
+}
+
+export function originPolicy(env: {
+  CLOUD_API_ORIGIN: string;
+  TOKEN_ORIGIN?: string;
+  CATALOG_ORIGINS?: string;
+}): OriginPolicy {
+  const endpoint = csvOrigins(env.CLOUD_API_ORIGIN);
+  if (endpoint.length !== 1 || isPrivateHost(new URL(endpoint[0]!).hostname))
+    throw new ProviderAuthError('provider_credentials');
+  return {
+    tokenOrigins: new Set([...endpoint, ...csvOrigins(env.TOKEN_ORIGIN)]),
+    catalogOrigins: new Set([...endpoint, ...csvOrigins(env.CATALOG_ORIGINS)]),
+  };
+}
+
+/** Loopback, private and link-local literals are never a provider endpoint. */
+export function isPrivateHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    const [a = 0, b = 0] = host.split('.').map(Number);
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 198 && (b === 18 || b === 19)) ||
+      a >= 224
+    );
+  }
+  if (host.includes(':')) {
+    if (host === '::' || host === '::1') return true;
+    if (host.startsWith('::ffff:')) return isPrivateHost(host.slice(7));
+    return (
+      /^f[cd][0-9a-f]{2}:/.test(host) ||
+      /^fe[89ab][0-9a-f]:/.test(host) ||
+      host.startsWith('ff')
+    );
+  }
+  return false;
+}
+
+function pinned(url: URL, allowed: ReadonlySet<string>): URL {
+  if (!allowed.has(url.origin) || isPrivateHost(url.hostname))
+    throw new ProviderAuthError('provider_credentials');
+  return url;
+}
+
+export type AuthDependencies = {
+  secrets: SecretStore;
+  /** Shared access-token cache; one per relay instance. */
+  tokens: AccessTokenCache;
+  /** Deployment-pinned origins for a credential exchange or a service catalog. */
+  origins: OriginPolicy;
+  /** The installed pack, so a token cache entry never crosses packs. */
+  packHash?: string;
+  now?: () => number;
+  fetch?: typeof fetch;
+};
+
+/** A rendered value must never carry a line break or a NUL into a header. */
+function assertSafeValues(values: Record<string, string>) {
+  for (const value of Object.values(values))
+    if (/[\r\n\x00]/.test(value)) throw new ProviderAuthError('provider_credentials');
+  return values;
+}
+
+export type AuthResult = {
+  /** Header values to set. */
+  headers: Record<string, string>;
+  /** Extra form fields a `form` placement adds to the request body. */
+  fields: Record<string, string>;
+  /** When set, the body is this JSON wrapped in this form field. */
+  payload: { field: string; value: string } | null;
+  /**
+   * The base address every API call must use instead of the pack's origin, when the
+   * credential carries a service catalog (OpenStack). Null for every other family.
+   */
+  base: URL | null;
+};
+
+const noAuth = { headers: {}, fields: {}, payload: null, base: null } satisfies AuthResult;
+
+/** Access tokens are reused until shortly before expiry and never persisted. */
+export class AccessTokenCache {
+  private readonly entries = new Map<string, { value: string; expiresAt: number }>();
+
+  constructor(private readonly now: () => number = Date.now) {}
+
+  read(key: string): string | null {
+    const entry = this.entries.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= this.now()) {
+      this.entries.delete(key);
+      return null;
+    }
+    return entry.value;
+  }
+
+  write(key: string, value: string, expiresInSeconds: number) {
+    // Refresh a minute early so a request never races the expiry.
+    const lifetime = Math.max(30, Math.min(expiresInSeconds - 60, 3600));
+    this.entries.set(key, { value, expiresAt: this.now() + lifetime * 1000 });
+    if (this.entries.size > 8) this.entries.delete(this.entries.keys().next().value!);
+  }
+
+  clear(key: string) {
+    this.entries.delete(key);
+  }
+}
+
+function hex(value: ArrayBuffer | Uint8Array) {
+  return Array.from(
+    value instanceof Uint8Array ? value : new Uint8Array(value),
+    (byte) => byte.toString(16).padStart(2, '0'),
+  ).join('');
+}
+
+/**
+ * The headers one upstream request must carry, plus an optional catalog base address.
+ * The body is serialized once by the caller, so a signature always covers the exact
+ * bytes that are sent.
+ */
+export async function authorize(
+  auth: AuthConfig,
+  request: SignedRequest,
+  deps: AuthDependencies,
+): Promise<AuthResult> {
+  const now = deps.now ?? Date.now;
+  if (auth.kind === 'header') {
+    const secret = await deps.secrets.get(auth.secret);
+    const credential = auth.encode === 'base64' ? base64(encoder.encode(secret)) : secret;
+    return {
+      ...noAuth,
+      headers: assertSafeValues({ [auth.header]: `${auth.prefix}${credential}` }),
+    };
+  }
+  if (auth.kind === 'hmac') return signedHeaders(auth, request, deps.secrets, now());
+  if (auth.kind === 'sigv4')
+    return { ...noAuth, headers: assertSafeValues(await sigv4Headers(auth, request, deps.secrets, now())) };
+  if (auth.kind === 'oauth-jwt-exchange')
+    return { ...noAuth, headers: assertSafeValues(await jwtHeaders(auth, deps, now())) };
+  if (auth.kind === 'oauth-client-credentials')
+    return { ...noAuth, headers: assertSafeValues(await clientCredentialsHeaders(auth, deps)) };
+  if (auth.kind === 'apikey-exchange')
+    return { ...noAuth, headers: assertSafeValues(await apiKeyHeaders(auth, deps)) };
+  return keystone(auth, request, deps, now());
+}
+
+/**
+ * The cache key of an API-key exchange. It depends on the key's value, so it is read
+ * here rather than in `tokenKey`, and the digest is over `[kind, pack, tokenUrl, sha256]`
+ * so no two entries can coincide across families, packs or token hosts. The value never
+ * appears in the key.
+ */
+async function apiKeyTokenKey(
+  auth: Extract<AuthConfig, { kind: 'apikey-exchange' }>,
+  deps: AuthDependencies,
+  pack: string,
+): Promise<string> {
+  const value = await deps.secrets.get(auth.secret);
+  const digest = hex(await crypto.subtle.digest('SHA-256', encoder.encode(value)));
+  return [auth.kind, pack, auth.tokenUrl, digest].join('|');
+}
+
+/** Drop a cached token so the next attempt exchanges a fresh one. */
+export async function invalidateToken(auth: AuthConfig, deps: AuthDependencies): Promise<void> {
+  const key = await tokenKey(auth, deps);
+  if (key !== null) deps.tokens.clear(key);
+}
+
+function tokenKey(auth: AuthConfig, deps: AuthDependencies): string | Promise<string> | null {
+  const pack = deps.packHash ?? '';
+  if (auth.kind === 'oauth-jwt-exchange')
+    return [auth.kind, pack, auth.tokenUrl, auth.serviceAccount, auth.scope ?? '', auth.audience ?? ''].join('|');
+  if (auth.kind === 'oauth-client-credentials')
+    return [auth.kind, pack, auth.tokenUrl, auth.clientId, auth.scope ?? ''].join('|');
+  if (auth.kind === 'apikey-exchange')
+    // The slot name is not the credential: a rotated key in the same slot, or a second
+    // SecretStore sharing one cache, would be served the previous key's token until it
+    // expires. The key is therefore a SHA-256 digest of the secret's value (never the
+    // value itself), bound to the family, the pack and the token host.
+    return apiKeyTokenKey(auth, deps, pack);
+  if (auth.kind === 'keystone-v3')
+    return [auth.kind, pack, auth.tokenPath, auth.secret, auth.serviceType, auth.interface, auth.region ?? ''].join('|');
+  return null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Request signing (bounded template)                                          */
+/* -------------------------------------------------------------------------- */
+
+async function hmacKey(secret: string, algorithm: 'sha1' | 'sha256' | 'sha512') {
+  return crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: `SHA-${algorithm === 'sha1' ? '1' : algorithm === 'sha256' ? '256' : '512'}` },
+    false,
+    ['sign'],
+  );
+}
+
+/**
+ * The renderable parts one signed request exposes to a pack's canonical string. Exported
+ * so the signing fixtures pin each part (the query value/name spellings included) without
+ * going through a live exchange.
+ */
+export async function signingMaterial(
+  auth: Extract<AuthConfig, { kind: 'hmac' }>,
+  request: SignedRequest,
+  secrets: Record<string, string>,
+  now: number,
+  payload: { value: string } | null = null,
+  signature = '',
+) {
+  const date = new Date(now);
+  const values: Record<string, string> = {
+    method: request.method,
+    path: request.url.pathname,
+    // The route as the API names its action: its prefix removed, no leading slash.
+    action: (auth.actionStrip !== null && request.url.pathname.startsWith(auth.actionStrip)
+      ? request.url.pathname.slice(auth.actionStrip.length)
+      : request.url.pathname
+    ).replace(/^\/+|\/+$/g, ''),
+    req: payload?.value ?? '',
+    // A real nonce: one random value per request, stable across parts and values.
+    nonce: hex(crypto.getRandomValues(new Uint8Array(16))),
+    query: request.url.search.slice(1),
+    // Canonical lines that sign the query values without their names (or the names
+    // alone) get both spellings of the request's own query in its own order.
+    queryValues: [...request.url.searchParams.values()].join(''),
+    queryNames: [...request.url.searchParams.keys()].join(';'),
+    target: request.url.pathname + request.url.search,
+    fullUrl: request.url.href,
+    body: request.body,
+    bodySha256: await sha256(encoder.encode(request.body)),
+    contentMd5: request.body === '' ? '' : md5Hex(encoder.encode(request.body)),
+    contentType: request.contentType ?? '',
+    date: date.toUTCString(),
+    amzDate: date.toISOString().replace(/[:-]|\.\d{3}/g, ''),
+    dateStamp: date.toISOString().slice(0, 10).replaceAll('-', ''),
+    timestamp: '',
+    timestampMs: String(now),
+    signature,
+  };
+  if (auth.timestamp) {
+    const seconds = Math.floor(now / 1000) + (auth.timestamp.offsetSeconds ?? 0);
+    values.timestamp = String(auth.timestamp.unit === 'milliseconds' ? seconds * 1000 : seconds);
+  }
+
+  const render = (template: string) =>
+    template.replace(/\{([A-Za-z0-9.]+)\}/g, (_match, name: string) => {
+      const secret = /^secret\.(.+)$/.exec(name);
+      if (secret) return secrets[secret[1]!] ?? '';
+      const value = values[name];
+      if (value === undefined) throw new ProviderAuthError('provider_credentials');
+      return value;
+    });
+  return { values, render };
+}
+
+async function signedHeaders(
+  auth: Extract<AuthConfig, { kind: 'hmac' }>,
+  request: SignedRequest,
+  store: SecretStore,
+  now: number,
+): Promise<AuthResult> {
+  const secrets: Record<string, string> = {};
+  for (const [name, slot] of Object.entries(auth.secrets)) secrets[name] = await store.get(slot);
+  // A two-part credential may have to travel inside the body before it is signed.
+  let payload: { field: string; value: string } | null = null;
+  if (auth.payload) {
+    const body = request.json;
+    if (!body || typeof body !== 'object' || Array.isArray(body))
+      throw new ProviderAuthError('provider_credentials');
+    const merged: Record<string, unknown> = { ...(body as Record<string, unknown>) };
+    for (const field of auth.payload.fields) {
+      const value = secrets[field.secret]!;
+      if (field.take !== undefined && value.length < field.take)
+        throw new ProviderAuthError('provider_credentials');
+      merged[field.field] = field.take === undefined ? value : value.slice(0, field.take);
+    }
+    payload = { field: auth.payload.field, value: JSON.stringify(merged) };
+  }
+  if (!auth.methods.includes(request.method as (typeof auth.methods)[number]))
+    return { ...noAuth, payload };
+  const material = await signingMaterial(auth, request, secrets, now, payload);
+  const message = auth.parts.map(material.render).join(auth.separator);
+  let signature: ArrayBuffer;
+  if (auth.mode === 'keyed') {
+    if (auth.key === null) throw new ProviderAuthError('provider_credentials');
+    const raw = secrets[auth.key]!;
+    const key =
+      auth.keyEncoding === 'base64'
+        ? Uint8Array.from(atob(raw), (character) => character.charCodeAt(0))
+        : Uint8Array.from(encoder.encode(raw));
+    const imported = await crypto.subtle
+      .importKey('raw', key, { name: 'HMAC', hash: `SHA-${auth.algorithm === 'sha1' ? '1' : auth.algorithm === 'sha256' ? '256' : '512'}` }, false, ['sign'])
+      .catch(() => {
+        throw new ProviderAuthError('provider_credentials');
+      });
+    signature = await crypto.subtle.sign('HMAC', imported, encoder.encode(message));
+  } else {
+    signature = await crypto.subtle.digest(
+      `SHA-${auth.algorithm === 'sha1' ? '1' : auth.algorithm === 'sha256' ? '256' : '512'}`,
+      encoder.encode(message),
+    );
+  }
+  const encoded = auth.encoding === 'hex' ? hex(signature) : base64(signature);
+  const values: Record<string, string> = {};
+  if (auth.placement === 'header' && auth.timestamp?.header)
+    values[auth.timestamp.header.toLowerCase()] = material.values.timestamp!;
+  for (const [name, template] of Object.entries(auth.headers)) {
+    const value = material.render(template.replaceAll('{signature}', encoded));
+    // A secret with a line break must never become a second header.
+    if (/[\r\n]/.test(value)) throw new ProviderAuthError('provider_credentials');
+    // An empty rendering omits the header: `Content-MD5` has no value without a body.
+    if (value !== '') values[name.toLowerCase()] = value;
+  }
+  assertSafeValues(values);
+  return auth.placement === 'header'
+    ? { ...noAuth, headers: values, payload }
+    : { ...noAuth, fields: values, payload };
+}
+
+/* -------------------------------------------------------------------------- */
+/* SigV4 and compatible variants                                               */
+/* -------------------------------------------------------------------------- */
+
+/** RFC 3986 encoding, which is what SigV4 canonicalizes with. */
+function rfc3986(value: string) {
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (character) => '%' + character.charCodeAt(0).toString(16).toUpperCase(),
+  );
+}
+
+/**
+ * SigV4 canonical URI: each segment is decoded, then RFC 3986 encoded once. Encoding the
+ * raw pathname would turn an already-encoded `%20` into `%2520`.
+ */
+function canonicalUri(pathname: string) {
+  return pathname
+    .split('/')
+    .map((segment) => {
+      let decoded = segment;
+      try {
+        decoded = decodeURIComponent(segment);
+      } catch {
+        // A malformed escape is signed as written rather than guessed at.
+      }
+      return rfc3986(decoded);
+    })
+    .join('/');
+}
+
+function canonicalQuery(search: string) {
+  const pairs = [...new URLSearchParams(search).entries()]
+    .map(([name, value]) => [rfc3986(name), rfc3986(value)] as const)
+    .sort(([aName, aValue], [bName, bValue]) =>
+      aName === bName ? (aValue < bValue ? -1 : aValue > bValue ? 1 : 0) : aName < bName ? -1 : 1,
+    );
+  return pairs.map(([name, value]) => `${name}=${value}`).join('&');
+}
+
+async function hmacBytes(keyBytes: Uint8Array<ArrayBuffer>, value: string): Promise<ArrayBuffer> {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    keyBytes,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  return crypto.subtle.sign('HMAC', key, encoder.encode(value));
+}
+
+/** AWS signing key: HMAC(HMAC(HMAC(HMAC("AWS4"+secret, date), region), service), "aws4_request"). */
+async function signingKey(secret: string, date: string, region: string, service: string) {
+  let key = Uint8Array.from(encoder.encode('AWS4' + secret));
+  for (const value of [date, region, service, 'aws4_request'])
+    key = new Uint8Array(await hmacBytes(key as Uint8Array<ArrayBuffer>, value));
+  return key;
+}
+
+/**
+ * AWS Signature Version 4 over WebCrypto, parameterized so a compatible service with a
+ * different label, timestamp format or signed-header set (ZC2-HMAC-SHA256) uses the same
+ * code. Works identically in a Worker, in Node and in the single executable.
+ */
+export async function sigv4Headers(
+  auth: Extract<AuthConfig, { kind: 'sigv4' }>,
+  request: SignedRequest,
+  store: SecretStore,
+  now: number,
+): Promise<Record<string, string>> {
+  const accessKeyId = await store.get(auth.accessKeyId);
+  const secretAccessKey = await store.get(auth.secretAccessKey);
+  const sessionToken = auth.sessionToken === null ? null : await store.get(auth.sessionToken);
+  const date = new Date(now);
+  const amzDate = date.toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const dateStamp = amzDate.slice(0, 8);
+  const timestamp = auth.timestamp.format === 'amz' ? amzDate : String(Math.floor(now / 1000));
+  const scope = auth.scope ? [dateStamp, auth.scope.region, auth.scope.service, 'aws4_request'].join('/') : null;
+  const payloadHash = await sha256(encoder.encode(request.body));
+  const values: Record<string, string> = {
+    host: request.url.host,
+    // SigV4 signs lower-case header names; the pack may write `X-Amz-Date`.
+    [auth.timestamp.header.toLowerCase()]: timestamp,
+  };
+  if (request.contentType !== null) values['content-type'] = request.contentType;
+  if (auth.contentSha256Header) values['x-amz-content-sha256'] = payloadHash;
+  if (sessionToken !== null) values['x-amz-security-token'] = sessionToken;
+  // A pack may pin the exact signed set; otherwise every header the transport adds is signed.
+  const names = (auth.signedHeaders ?? Object.keys(values)).map((name) => name.toLowerCase()).sort();
+  const canonicalHeaders = names
+    .map((name) => `${name}:${(values[name] ?? '').trim().replace(/\s+/g, ' ')}\n`)
+    .join('');
+  const signedHeaders = names.join(';');
+  const canonicalRequest = [
+    request.method,
+    canonicalUri(auth.canonicalPath ?? request.url.pathname),
+    canonicalQuery(request.url.search),
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash,
+  ].join('\n');
+  const stringToSign = [
+    auth.algorithm,
+    timestamp,
+    ...(scope === null ? [] : [scope]),
+    await sha256(encoder.encode(canonicalRequest)),
+  ].join('\n');
+  const key = scope
+    ? await signingKey(secretAccessKey, dateStamp, auth.scope!.region, auth.scope!.service)
+    : await hmacKey(secretAccessKey, 'sha256');
+  const signature = hex(
+    scope
+      ? await hmacBytes(key as Uint8Array<ArrayBuffer>, stringToSign)
+      : await crypto.subtle.sign('HMAC', key as CryptoKey, encoder.encode(stringToSign)),
+  );
+  const headers: Record<string, string> = {
+    ...values,
+    authorization: `${auth.algorithm} Credential=${accessKeyId}${scope ? '/' + scope : ''}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
+  };
+  // fetch sets Host from the URL; a duplicate header is rejected by some runtimes.
+  delete headers.host;
+  return headers;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Token exchanges                                                             */
+/* -------------------------------------------------------------------------- */
+
+function base64url(value: string | Uint8Array) {
+  const bytes = typeof value === 'string' ? encoder.encode(value) : value;
+  return base64(bytes).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+}
+
+function pemToDer(pem: string) {
+  const body = pem
+    .replace(/-----BEGIN [^-]+-----/, '')
+    .replace(/-----END [^-]+-----/, '')
+    .replace(/\s+/g, '');
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(body)) throw new ProviderAuthError('provider_credentials');
+  return Uint8Array.from(atob(body), (character) => character.charCodeAt(0)) as Uint8Array<ArrayBuffer>;
+}
+
+type TokenAnswer = { access_token?: unknown; expires_in?: unknown };
+
+async function exchange(
+  deps: AuthDependencies,
+  tokenUrl: string,
+  body: Record<string, string>,
+  headers: Record<string, string>,
+): Promise<{ token: string; expiresIn: number }> {
+  const response = await (deps.fetch ?? fetch)(tokenUrl, {
+    method: 'POST',
+    redirect: 'manual',
+    signal: AbortSignal.timeout(10_000),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json', ...headers },
+    body: new URLSearchParams(body).toString(),
+  }).catch(() => {
+    throw new ProviderAuthError('provider_auth_failed');
+  });
+  const answer = (await response.json().catch(() => null)) as TokenAnswer | null;
+  const expiresIn = Number(answer?.expires_in);
+  if (!response.ok || typeof answer?.access_token !== 'string' || !answer.access_token)
+    throw new ProviderAuthError('provider_auth_failed');
+  return { token: answer.access_token, expiresIn: Number.isFinite(expiresIn) ? expiresIn : 600 };
+}
+
+/**
+ * A signed JWT assertion exchanged for an access token. The assertion is signed with the
+ * customer's service-account key inside the relay; the key never leaves it.
+ */
+async function jwtHeaders(
+  auth: Extract<AuthConfig, { kind: 'oauth-jwt-exchange' }>,
+  deps: AuthDependencies,
+  now: number,
+): Promise<Record<string, string>> {
+  const raw = await deps.secrets.get(auth.serviceAccount);
+  let account: { client_email?: unknown; private_key?: unknown };
+  try {
+    account = JSON.parse(raw) as typeof account;
+  } catch {
+    throw new ProviderAuthError('provider_credentials');
+  }
+  if (
+    typeof account.client_email !== 'string' ||
+    !/^[^@\s]{1,128}@[^@\s]{1,128}$/.test(account.client_email) ||
+    typeof account.private_key !== 'string' ||
+    !account.private_key.includes('BEGIN PRIVATE KEY')
+  )
+    throw new ProviderAuthError('provider_credentials');
+  const keyString = account.private_key;
+  const tokenUrl = pinned(new URL(auth.tokenUrl), deps.origins.tokenOrigins);
+  const cacheKey = (await tokenKey(auth, deps))!;
+  let token = deps.tokens.read(cacheKey);
+  if (token === null) {
+    const key = await crypto.subtle
+      .importKey('pkcs8', pemToDer(keyString), { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign'])
+      .catch(() => {
+        throw new ProviderAuthError('provider_credentials');
+      });
+    const issuedAt = Math.floor(now / 1000);
+    const claims = {
+      iss: account.client_email,
+      aud: auth.audience ?? tokenUrl.href,
+      ...(auth.scope === null ? {} : { scope: auth.scope }),
+      iat: issuedAt,
+      exp: issuedAt + auth.assertionSeconds,
+    };
+    const unsigned =
+      base64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' })) +
+      '.' +
+      base64url(JSON.stringify(claims));
+    const signature = await crypto.subtle
+      .sign('RSASSA-PKCS1-v1_5', key, encoder.encode(unsigned))
+      .catch(() => {
+        throw new ProviderAuthError('provider_credentials');
+      });
+    const answer = await exchange(
+      deps,
+      tokenUrl.href,
+      {
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion: unsigned + '.' + base64url(new Uint8Array(signature)),
+      },
+      {},
+    );
+    token = answer.token;
+    deps.tokens.write(cacheKey, token, answer.expiresIn);
+  }
+  return { [auth.header]: auth.prefix + token };
+}
+
+async function clientCredentialsHeaders(
+  auth: Extract<AuthConfig, { kind: 'oauth-client-credentials' }>,
+  deps: AuthDependencies,
+): Promise<Record<string, string>> {
+  const id = await deps.secrets.get(auth.clientId);
+  const secret = await deps.secrets.get(auth.clientSecret);
+  const tokenUrl = pinned(new URL(auth.tokenUrl), deps.origins.tokenOrigins);
+  const cacheKey = (await tokenKey(auth, deps))!;
+  let token = deps.tokens.read(cacheKey);
+  if (token === null) {
+    const answer = await exchange(
+      deps,
+      tokenUrl.href,
+      {
+        grant_type: 'client_credentials',
+        ...(auth.scope === null ? {} : { scope: auth.scope }),
+        ...(auth.clientAuth === 'body' ? { client_id: id, client_secret: secret } : {}),
+      },
+      auth.clientAuth === 'basic'
+        ? { authorization: 'Basic ' + base64(encoder.encode(`${id}:${secret}`)) }
+        : {},
+    );
+    token = answer.token;
+    deps.tokens.write(cacheKey, token, answer.expiresIn);
+  }
+  return { [auth.header]: auth.prefix + token };
+}
+
+/**
+ * A static API key exchanged for a bearer token: the key travels once, in the documented
+ * form body, and the token is reused until shortly before it expires. The key never leaves
+ * this process, and the token never reaches the caller.
+ */
+async function apiKeyHeaders(
+  auth: Extract<AuthConfig, { kind: 'apikey-exchange' }>,
+  deps: AuthDependencies,
+): Promise<Record<string, string>> {
+  const key = await deps.secrets.get(auth.secret);
+  const tokenUrl = pinned(new URL(auth.tokenUrl), deps.origins.tokenOrigins);
+  const cacheKey = (await tokenKey(auth, deps))!;
+  let token = deps.tokens.read(cacheKey);
+  if (token === null) {
+    const answer = await exchange(
+      deps,
+      tokenUrl.href,
+      { grant_type: auth.grantType, [auth.keyField]: key, ...(auth.fields ?? {}) },
+      {},
+    );
+    token = answer.token;
+    deps.tokens.write(cacheKey, token, answer.expiresIn);
+  }
+  return { [auth.header]: auth.prefix + token };
+}
+
+/**
+ * OpenStack Keystone v3: sign in once, keep the token until it expires, and read the
+ * service catalog so the API calls address the compute endpoint the token grants rather
+ * than a hard-coded host.
+ */
+async function keystone(
+  auth: Extract<AuthConfig, { kind: 'keystone-v3' }>,
+  request: SignedRequest,
+  deps: AuthDependencies,
+  now: number,
+): Promise<AuthResult> {
+  const raw = await deps.secrets.get(auth.secret);
+  let credential: {
+    username?: unknown;
+    password?: unknown;
+    project?: unknown;
+    projectId?: unknown;
+    userDomain?: unknown;
+    projectDomain?: unknown;
+  };
+  try {
+    credential = JSON.parse(raw) as typeof credential;
+  } catch {
+    throw new ProviderAuthError('provider_credentials');
+  }
+  const name = credential.username;
+  const password = credential.password;
+  if (
+    typeof name !== 'string' ||
+    name === '' ||
+    typeof password !== 'string' ||
+    password.length < 8 ||
+    password.length > 1024
+  )
+    throw new ProviderAuthError('provider_credentials');
+  const domain = (value: unknown) =>
+    typeof value === 'string' && value !== '' ? value : 'Default';
+  const cacheKey = (await tokenKey(auth, deps))!;
+  let cached = deps.tokens.read(cacheKey);
+  if (cached === null) {
+    const user = { name, password, domain: { name: domain(credential.userDomain) } };
+    const project =
+      typeof credential.projectId === 'string' && credential.projectId !== ''
+        ? { id: credential.projectId }
+        : typeof credential.project === 'string' && credential.project !== ''
+          ? { name: credential.project, domain: { name: domain(credential.projectDomain) } }
+          : null;
+    // `new URL(path, origin)` follows `//host` and `@`; the resolved origin decides.
+    const tokenUrl = new URL(auth.tokenPath, request.url.origin);
+    if (tokenUrl.origin !== request.url.origin) throw new ProviderAuthError('provider_credentials');
+    const response = await (deps.fetch ?? fetch)(
+      tokenUrl.href,
+      {
+        method: 'POST',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10_000),
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({
+          auth: { identity: { methods: ['password'], password: { user } }, ...(project ? { scope: { project } } : {}) },
+        }),
+      },
+    ).catch(() => {
+      throw new ProviderAuthError('provider_auth_failed');
+    });
+    const subject = response.headers.get(auth.subjectTokenHeader);
+    const body = (await response.json().catch(() => null)) as unknown;
+    const expiresAt = body ? pointer(body, auth.expiresAt) : undefined;
+    if (
+      !response.ok ||
+      typeof subject !== 'string' ||
+      subject === '' ||
+      subject.length > 8192 ||
+      typeof expiresAt !== 'string' ||
+      !Number.isFinite(Date.parse(expiresAt))
+    )
+      throw new ProviderAuthError('provider_auth_failed');
+    const base = auth.catalogOrigin ? catalogBase(body, auth, deps.origins) : null;
+    const lifetime = Math.floor((Date.parse(expiresAt) - now) / 1000);
+    deps.tokens.write(cacheKey, JSON.stringify({ subject, base: base?.href ?? null }), Math.max(lifetime, 60));
+    cached = JSON.stringify({ subject, base: base?.href ?? null });
+  }
+  const { subject, base } = JSON.parse(cached) as { subject: string; base: string | null };
+  return {
+    ...noAuth,
+    headers: assertSafeValues({ [auth.header]: auth.prefix + subject }),
+    base: base === null ? null : new URL(base),
+  };
+}
+
+function pointer(value: unknown, path: string): unknown {
+  let current: unknown = value;
+  for (const segment of path.split('/').slice(1)) {
+    if (current === null || typeof current !== 'object') return undefined;
+    current = (current as Record<string, unknown>)[segment.replaceAll('~1', '/').replaceAll('~0', '~')];
+  }
+  return current;
+}
+
+/** The one public/internal endpoint of the requested service in the token's catalog. */
+function catalogBase(
+  body: unknown,
+  auth: Extract<AuthConfig, { kind: 'keystone-v3' }>,
+  origins: OriginPolicy,
+): URL {
+  const catalog = pointer(body, '/token/catalog');
+  if (!Array.isArray(catalog)) throw new ProviderAuthError('provider_auth_failed');
+  const matches: URL[] = [];
+  for (const service of catalog) {
+    if (!service || typeof service !== 'object') continue;
+    if ((service as { type?: unknown }).type !== auth.serviceType) continue;
+    const endpoints = (service as { endpoints?: unknown }).endpoints;
+    if (!Array.isArray(endpoints)) continue;
+    for (const endpoint of endpoints) {
+      if (!endpoint || typeof endpoint !== 'object') continue;
+      const row = endpoint as { interface?: unknown; region?: unknown; region_id?: unknown; url?: unknown };
+      if (row.interface !== auth.interface) continue;
+      const region = row.region_id ?? row.region;
+      if (auth.region !== null && region !== undefined && region !== auth.region) continue;
+      if (typeof row.url !== 'string') continue;
+      let url: URL;
+      try {
+        url = new URL(row.url);
+      } catch {
+        continue;
+      }
+      if (
+        url.protocol !== 'https:' ||
+        url.username ||
+        url.password ||
+        url.search ||
+        url.hash ||
+        !origins.catalogOrigins.has(url.origin) ||
+        isPrivateHost(url.hostname)
+      )
+        continue;
+      matches.push(url);
+    }
+  }
+  if (matches.length !== 1) throw new ProviderAuthError('provider_auth_failed');
+  return matches[0]!;
+}

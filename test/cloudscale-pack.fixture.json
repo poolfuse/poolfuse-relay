@@ -1,0 +1,250 @@
+{
+  "id": "cloudscale",
+  "version": "1.1.0",
+  "licence": "PoolFuse Relay Pack Licence 1.0: for use only with a relay connected to a PoolFuse account; no redistribution",
+  "policy": {
+    "create": [
+      "/name",
+      "/zone",
+      "/flavor",
+      "/image",
+      "/volume_size_gb",
+      "/ssh_keys",
+      "/user_data",
+      "/tags",
+      "/use_public_network",
+      "/use_private_network",
+      "/use_ipv6"
+    ],
+    "read": [
+      "/v1/servers(?:/[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})?",
+      "/v1/(?:regions|flavors|images)",
+      "/v1/volumes(?:/[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})?",
+      "/v1/floating-ips(?:/[^/?]+)?"
+    ],
+    "serverAction": [
+      {
+        "class": "power",
+        "command": "start"
+      },
+      {
+        "class": "power",
+        "command": "stop"
+      },
+      {
+        "class": "power",
+        "command": "reboot"
+      }
+    ],
+    "volumeCreate": []
+  },
+  "endpoint": {
+    "authHeader": "authorization",
+    "authPrefix": "Bearer ",
+    "authStyle": "bearer",
+    "minimumLeaseVersion": "2.3.0",
+    "origin": "https://api.cloudscale.invalid"
+  },
+  "receipt": {
+    "addresses": [
+      "/interfaces/0/addresses/0/address",
+      "/interfaces/0/addresses/1/address"
+    ],
+    "id": "/uuid",
+    "ips": [
+      {
+        "pointer": "/interfaces/0/addresses/0/address",
+        "version": "v4"
+      },
+      {
+        "pointer": "/interfaces/0/addresses/1/address",
+        "version": "v6"
+      }
+    ],
+    "name": "/name",
+    "root": "",
+    "status": "/status"
+  },
+  "lease": {
+    "createRoot": null,
+    "excludedPlanPrefix": "gpu2-",
+    "marker": "labels",
+    "maxPages": 1,
+    "pagination": {
+      "kind": "none"
+    },
+    "planField": "/flavor/slug",
+    "responseStyle": "array",
+    "rowIdField": "/uuid",
+    "selector": null,
+    "selectorDelimiter": "=",
+    "serverCollection": "",
+    "serverIdPattern": "[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}",
+    "serverIdType": "string"
+  },
+  "rules": {
+    "actionFields": {},
+    "actionStyle": "direct-path",
+    "backupsField": "/backups",
+    "createRule": "network",
+    "createTemplate": {
+      "flavor": "{plan}",
+      "image": "{image}",
+      "name": "{name}",
+      "ssh_keys": [
+        "{sshPublicKey}"
+      ],
+      "tags": {
+        "$merge": [
+          "{labels:object}",
+          {
+            "mcbp-lease": "{lease}",
+            "mcbp-owner": "{owner}",
+            "{labelKey}": "{labelValue}"
+          }
+        ]
+      },
+      "use_ipv6": true,
+      "use_private_network": false,
+      "use_public_network": true,
+      "user_data": "{userData}",
+      "volume_size_gb": 10,
+      "zone": "{region}"
+    },
+    "imageField": "/image",
+    "keyPath": "/v1/servers",
+    "labelKeyField": "/key",
+    "labelListPath": "/tags",
+    "labelValueField": "/value",
+    "marker": "labels",
+    "markerPath": "/tags",
+    "nameField": "/name",
+    "networkField": "/",
+    "networkFields": [
+      "/use_public_network",
+      "/use_private_network"
+    ],
+    "ownerKey": "mcbp-owner",
+    "ownerMarkerFormat": "m{digest:64}",
+    "ownerPattern": "m[a-f0-9]{64}",
+    "planField": "/flavor",
+    "regionField": "/zone",
+    "serverPath": "/v1/servers",
+    "snapshotPath": "/v1/volume-snapshots/",
+    "sshKeyKind": "public-keys",
+    "sshKeysField": "/ssh_keys",
+    "volumeId": "uuid",
+    "volumePath": "/v1/volumes",
+    "volumeServerField": "/servers",
+    "volumeSizeField": "/volume_size_gb"
+  },
+  "runtime": {
+    "accountAlias": null,
+    "accountPath": null,
+    "checkVolumeRegion": false,
+    "consoleFields": [],
+    "dependencies": [
+      {
+        "kind": "volumes",
+        "matches": [
+          {
+            "field": "/servers/0/uuid",
+            "strategy": "field"
+          }
+        ],
+        "requireMarker": true
+      },
+      {
+        "kind": "floating_ips",
+        "matches": [
+          {
+            "field": "/server/uuid",
+            "strategy": "field"
+          }
+        ],
+        "requireMarker": false
+      }
+    ],
+    "dependencyPattern": "/v1/(floating-ips|volumes)(?:/[^/?]+)?",
+    "imageIdField": "/slug",
+    "imageIdPattern": "[a-z0-9][a-z0-9._-]{0,63}",
+    "imagePath": "/v1/images",
+    "imageRoot": "",
+    "imageRule": "catalog-list",
+    "leaseOnly": {
+      "anyQuery": [],
+      "catalogPath": "/v1/images",
+      "imagePattern": null,
+      "keyNameLookup": false,
+      "noQuery": [
+        "/v1/regions",
+        "/v1/flavors",
+        "/v1/images"
+      ],
+      "sentinelPath": null
+    },
+    "metricsPath": null,
+    "ownershipStyle": "labels",
+    "resources": [
+      {
+        "collection": "",
+        "kind": "servers",
+        "operations": [
+          "list"
+        ],
+        "response": "",
+        "route": "/v1/servers",
+        "rowId": "/uuid"
+      },
+      {
+        "collection": "",
+        "kind": "volumes",
+        "labelPath": "/tags",
+        "operations": [
+          "list",
+          "read"
+        ],
+        "response": "",
+        "route": "/v1/volumes",
+        "rowId": "/uuid"
+      },
+      {
+        "collection": "",
+        "kind": "floating_ips",
+        "operations": [
+          "list"
+        ],
+        "response": "",
+        "route": "/v1/floating-ips",
+        "rowId": "/network"
+      }
+    ],
+    "sentinelRequired": false,
+    "suppressionFingerprint": null,
+    "trackPrimaryIps": false,
+    "volumes": false
+  },
+  "teardown": {
+    "absence": {
+      "expectStatus": 404,
+      "kind": "status",
+      "pathTemplate": "/v1/servers/{id}"
+    },
+    "ownership": {
+      "key": "mcbp-lease",
+      "kind": "labels",
+      "pathTemplate": "/v1/servers/{id}",
+      "pointer": "/tags"
+    },
+    "steps": [
+      {
+        "expectStatus": [
+          204,
+          404
+        ],
+        "method": "DELETE",
+        "pathTemplate": "/v1/servers/{id}"
+      }
+    ]
+  }
+}

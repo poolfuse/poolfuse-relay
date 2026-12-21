@@ -1,0 +1,69 @@
+# PoolFuse relay — Wrangler template
+#
+# 1. Copy this file to `wrangler.toml` in your fork or download of the relay.
+# 2. Copy the provider, API origin, pack and connection ID from the setup
+#    screen, then choose your own plans, regions and caps. ALLOWED_PLANS and
+#    ALLOWED_REGIONS must not be empty; an empty list is invalid.
+# 3. Set the secrets (never put these in this file):
+#      pnpm exec wrangler secret put CLOUD_API_TOKEN
+#      pnpm exec wrangler secret put POOLFUSE_PUBLIC_KEY
+#      pnpm exec wrangler secret put RELAY_PACK
+#      pnpm exec wrangler secret put POOLFUSE_RELAY_EMERGENCY_TOKEN
+#    `RELAY_PACK` is the compact `gz1:` value from the setup screen.
+#    `POOLFUSE_RELAY_EMERGENCY_TOKEN` is the customer-held secret for
+#    `poolfuse relay reap-all --local` (the legacy `OPERATOR_EMERGENCY_TOKEN`
+#    and `MONOVPS_RELAY_EMERGENCY_TOKEN` names are still read). Generate it with
+#    `poolfuse relay init` or `openssl rand -base64 32`; it is never sent to
+#    PoolFuse. A blank or shorter-than-16-character token disables the endpoint.
+# 4. Deploy with `pnpm exec wrangler deploy`.
+#
+# Keep the compatibility date pinned to the relay release you deploy.
+
+name = "poolfuse-relay"
+main = "src/index.ts"
+compatibility_date = "2026-03-13"
+workers_dev = true
+preview_urls = false
+
+[vars]
+# The pack supplies the provider and API origin; copy them from the setup screen.
+PROVIDER = ""
+CLOUD_API_ORIGIN = ""
+# Comma-separated native plan and region identifiers you authorize.
+ALLOWED_PLANS = ""
+ALLOWED_REGIONS = ""
+# Lease-only is the default. Only LEASE_ONLY=false (and MAX_PERSISTENT) manages
+# persistent BYOC servers or a hosting panel.
+LEASE_ONLY = "true"
+MAX_PERSISTENT = "0"
+MAX_LEASED = "10"
+CREATES_PER_HOUR = "30"
+# Set ALLOW_CONSOLE=true only for signed console, rescue, password-reset or ISO
+# sessions: their answers carry an interactive provider login and a root password.
+ALLOW_CONSOLE = "false"
+# Native volume caps: volumes this relay may own at once, and the largest single
+# volume in GB (for creates and resizes).
+MAX_VOLUMES = "5"
+MAX_VOLUME_GB = "500"
+LEASE_MIN_TTL_SECONDS = "300"
+LEASE_MAX_TTL_SECONDS = "604800"
+# The daily Durable Object SQLite row-write ceiling used by the 80% admission
+# breaker. 100000 is the Workers Free limit; Workers Paid users raise it to their
+# plan's ceiling (for example 5000000). The breaker cannot be disabled: 0, "off",
+# "unlimited" or any value below 100 is refused at startup, because the remaining
+# 20% of the day's budget is always reserved for DELETE, the alarm reaper and the
+# local `reap-all` teardown.
+RELAY_DAILY_SQL_WRITE_LIMIT = "100000"
+REQUIRED_LABEL = "managed-by=monovps"
+# Hetzner only: the numeric ID of the empty identity placement group.
+SENTINEL_ID = ""
+# The connection ID shown in PoolFuse. Set POOLFUSE_PUBLIC_KEY as a secret above.
+POOLFUSE_CONNECTION_ID = ""
+
+[[durable_objects.bindings]]
+name = "RELAY_STATE"
+class_name = "RelayState"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayState"]

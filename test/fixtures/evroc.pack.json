@@ -1,0 +1,179 @@
+{
+  "endpoint": {
+    "auth": {
+      "assertionSeconds": 300,
+      "audience": "https://fixture.test/realms/evroc-customer/protocol/openid-connect/token",
+      "header": "authorization",
+      "kind": "oauth-jwt-exchange",
+      "prefix": "Bearer ",
+      "scope": null,
+      "serviceAccount": "EVROC_SERVICE_ACCOUNT",
+      "tokenUrl": "https://fixture.test/realms/evroc-customer/protocol/openid-connect/token"
+    },
+    "minimumLeaseVersion": "2.1.0",
+    "origin": "https://fixture.test"
+  },
+  "id": "evroc",
+  "lease": {
+    "createRoot": null,
+    "excludedPlanPrefix": "gn-",
+    "marker": "labels",
+    "maxPages": 1,
+    "pagination": {
+      "kind": "none"
+    },
+    "planField": "/spec/computeProfileRef",
+    "responseStyle": "nested",
+    "rowIdField": "/metadata/id",
+    "selector": null,
+    "selectorDelimiter": "=",
+    "serverCollection": "/items",
+    "serverIdPattern": "[a-z](?:[a-z0-9.-]{1,62})",
+    "serverIdType": "string"
+  },
+  "licence": "PoolFuse Relay Pack Licence 1.0: for use only with a relay connected to a PoolFuse account; no redistribution",
+  "policy": {
+    "create": [
+      "/action"
+    ],
+    "read": [
+      "/compute/v1beta2/global/computeProfiles",
+      "/compute/v1beta2/global/diskImages/evroc"
+    ],
+    "serverAction": [
+      {
+        "class": "power",
+        "command": "start"
+      },
+      {
+        "class": "power",
+        "command": "stop"
+      }
+    ],
+    "volumeCreate": []
+  },
+  "receipt": {
+    "addresses": [
+      "/status/networking/publicIPv4Address",
+      "/status/networking/privateIPv4Address"
+    ],
+    "id": "/metadata/id",
+    "name": "/metadata/id",
+    "root": "",
+    "status": "/status/virtualMachineStatus"
+  },
+  "rules": {
+    "actionFields": {
+      "start": [
+        "/spec/running"
+      ],
+      "stop": [
+        "/spec/running"
+      ]
+    },
+    "actionStyle": "body",
+    "backupsField": "/spec/backups",
+    "createErrors": [
+      {
+        "as": "provider_quota",
+        "codePath": "/reason",
+        "status": 403,
+        "values": [
+          "InsufficientQuota"
+        ]
+      }
+    ],
+    "createRule": "none",
+    "imageField": "/metadata/userLabels/mcbp-image",
+    "keyPath": "/iam/v1beta2/projects",
+    "labelKeyField": "/key",
+    "labelListPath": "/metadata/userLabels",
+    "labelValueField": "/value",
+    "marker": "labels",
+    "markerPath": "/metadata/userLabels",
+    "nameField": "/metadata/id",
+    "networkField": "/spec/networking/publicIPv4Address",
+    "networkFields": [
+      "/spec/networking/publicIPv4Address/static"
+    ],
+    "ownerKey": "mcbp-owner",
+    "ownerMarkerFormat": "{digest}",
+    "ownerPattern": "[0-9a-f]{64}",
+    "planField": "/spec/computeProfileRef",
+    "regionField": null,
+    "serverPath": "/iam/v1beta2/projects",
+    "snapshotPath": "/iam/v1beta2/projects",
+    "sshKeyKind": "public-keys",
+    "sshKeysField": "/spec/osSettings/ssh/authorizedKeys",
+    "volumeId": "uuid",
+    "volumePath": "/iam/v1beta2/projects",
+    "volumeServerField": "/status/diskUsage/0/virtualMachineRef",
+    "volumeSizeField": "/spec/diskSize/amount"
+  },
+  "runtime": {
+    "accountAlias": null,
+    "accountPath": null,
+    "checkVolumeRegion": false,
+    "consoleFields": [],
+    "dependencies": [],
+    "dependencyPattern": "/compute/v1beta2/global/diskImages/evroc/[a-z](?:[a-z0-9.-]{1,62})",
+    "imageIdPattern": "[a-z](?:[a-z0-9.-]{1,62})",
+    "imagePath": "/compute/v1beta2/global/diskImages/evroc/",
+    "imageRule": "type-in",
+    "leaseOnly": {
+      "anyQuery": [],
+      "catalogPath": null,
+      "imagePattern": null,
+      "keyNameLookup": false,
+      "noQuery": [
+        "/compute/v1beta2/global/computeProfiles",
+        "/compute/v1beta2/global/diskImages/evroc"
+      ],
+      "sentinelPath": null
+    },
+    "metricsPath": null,
+    "ownershipStyle": "labels",
+    "resources": [
+      {
+        "collection": "/items",
+        "kind": "images",
+        "operations": [
+          "list"
+        ],
+        "response": "/items",
+        "route": "/compute/v1beta2/global/diskImages/evroc",
+        "rowId": "/metadata/id"
+      }
+    ],
+    "sentinelRequired": false,
+    "suppressionFingerprint": null,
+    "trackPrimaryIps": false,
+    "volumes": false
+  },
+  "teardown": {
+    "absence": {
+      "expectStatus": 404,
+      "kind": "status",
+      "pathTemplate": "/compute/v1beta2/global/computeProfiles/{id}"
+    },
+    "steps": [
+      {
+        "expectStatus": [
+          200,
+          404
+        ],
+        "method": "GET",
+        "pathTemplate": "/compute/v1beta2/global/computeProfiles/{id}"
+      },
+      {
+        "expectStatus": [
+          200,
+          404
+        ],
+        "method": "DELETE",
+        "pathTemplate": "/compute/v1beta2/global/computeProfiles/{id}"
+      }
+    ]
+  },
+  "version": "1.1.0"
+}

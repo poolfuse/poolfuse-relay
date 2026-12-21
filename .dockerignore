@@ -1,0 +1,11 @@
+node_modules
+test
+dist
+.wrangler
+.git
+.dev.vars
+.env
+relay-data
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

@@ -1,0 +1,93 @@
+name: Release provenance
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@903f9c1a6ebcba6cf41d87230be49611ac97822e # v6.0.3
+      - name: Build
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run --if-present build
+      - name: Pack release artifact
+        run: |
+          mkdir release-package
+          npm pack --pack-destination release-package
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: npm-package
+          path: release-package/*.tgz
+          if-no-files-found: error
+
+  attest:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: npm-package
+          path: release-package
+      - name: Select the packed tarball
+        id: tarball
+        shell: bash
+        run: |
+          shopt -s nullglob
+          packages=(release-package/*.tgz)
+          if [[ ${#packages[@]} -ne 1 || ! ${packages[0]} =~ ^release-package/[a-zA-Z0-9._+-]+\.tgz$ ]]; then
+            echo "Expected one npm tarball with a valid filename" >&2
+            exit 1
+          fi
+          printf 'path=%s\n' "${packages[0]}" >> "$GITHUB_OUTPUT"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject_path: ${{ steps.tarball.outputs.path }}
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign the release artifact
+        env:
+          TARBALL: ${{ steps.tarball.outputs.path }}
+        run: |
+          cosign sign-blob --yes --bundle "$TARBALL.bundle" "$TARBALL"
+      - name: Upload artifact and signature to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          TARBALL: ${{ steps.tarball.outputs.path }}
+        run: gh release upload --clobber -- "$RELEASE_TAG" "$TARBALL" "$TARBALL.bundle"
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6
+        if: ${{ vars.NPM_PUBLISH == 'true' }}
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Publish npm package with provenance
+        if: ${{ vars.NPM_PUBLISH == 'true' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TARBALL: ${{ steps.tarball.outputs.path }}
+        run: npm publish --ignore-scripts --provenance "./$TARBALL"

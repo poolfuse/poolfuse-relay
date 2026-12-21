@@ -1,0 +1,356 @@
+{
+  "id": "fixture",
+  "version": "2.3.0",
+  "licence": "Test fixture pack. Not a real provider pack and not for deployment.",
+  "policy": {
+    "read": [
+      "/servers",
+      "/servers/i-[a-f0-9]{8,17}",
+      "/images/ami-[a-f0-9]{8,17}",
+      "/images/[A-Za-z0-9._:-]+",
+      "/keys",
+      "/keys/[^/]+",
+      "/volumes"
+    ],
+    "volumeCreate": [],
+    "serverAction": [
+      {
+        "command": "start",
+        "class": "power"
+      },
+      {
+        "command": "stop",
+        "class": "power"
+      },
+      {
+        "command": "reboot",
+        "class": "power"
+      }
+    ],
+    "create": [
+      "/ImageId",
+      "/InstanceType",
+      "/Placement_AvailabilityZone",
+      "/MinCount",
+      "/MaxCount",
+      "/KeyName",
+      "/BillingTerm",
+      "/tagSpecification",
+      "/DryRun"
+    ]
+  },
+  "endpoint": {
+    "origin": "https://ec2.fixture.test",
+    "minimumLeaseVersion": "2.3.0",
+    "auth": {
+      "kind": "sigv4",
+      "algorithm": "AWS4-HMAC-SHA256",
+      "scope": {
+        "region": "test-1",
+        "service": "ec2"
+      },
+      "timestamp": {
+        "header": "x-amz-date",
+        "format": "amz"
+      },
+      "accessKeyId": "TEST_ACCESS_KEY",
+      "secretAccessKey": "TEST_SECRET_KEY",
+      "sessionToken": null,
+      "contentSha256Header": false,
+      "signedHeaders": null,
+      "canonicalPath": null
+    },
+    "bodyEncoding": "form",
+    "responseEncoding": "xml"
+  },
+  "runtime": {
+    "leaseOnly": {
+      "noQuery": [
+        "/servers"
+      ],
+      "anyQuery": [],
+      "sentinelPath": null,
+      "keyNameLookup": false,
+      "catalogPath": null,
+      "imagePattern": null
+    },
+    "ownershipStyle": "labels",
+    "trackPrimaryIps": false,
+    "volumes": false,
+    "consoleFields": [],
+    "checkVolumeRegion": false,
+    "suppressionFingerprint": null,
+    "imageRule": "public-flag",
+    "imagePath": "/images/",
+    "imageIdPattern": "ami-[a-f0-9]{8,17}",
+    "sentinelRequired": false,
+    "accountAlias": null,
+    "accountPath": null,
+    "metricsPath": null,
+    "dependencyPattern": "^/(volumes)$",
+    "resources": [
+      {
+        "kind": "servers",
+        "route": "/servers",
+        "collection": "/servers",
+        "response": "/servers",
+        "rowId": "/instanceId",
+        "operations": [
+          "list",
+          "read"
+        ]
+      },
+      {
+        "kind": "volumes",
+        "route": "/volumes",
+        "collection": "/volumes",
+        "response": "/volumes",
+        "rowId": "/volumeId",
+        "operations": [
+          "list"
+        ]
+      }
+    ],
+    "dependencies": [
+      {
+        "kind": "volumes",
+        "requireMarker": false,
+        "matches": [
+          {
+            "strategy": "array",
+            "field": "/attachmentSet/item/instanceId"
+          }
+        ]
+      }
+    ]
+  },
+  "rules": {
+    "serverPath": "/servers",
+    "keyPath": "/keys",
+    "volumePath": "/volumes",
+    "snapshotPath": "/snapshots/",
+    "volumeId": "numeric",
+    "actionStyle": "body",
+    "ownerKey": "mcbp-owner",
+    "ownerPattern": "^m[a-f0-9]{62}$",
+    "planField": "/InstanceType",
+    "regionField": null,
+    "imageField": "/ImageId",
+    "backupsField": "/Backups",
+    "nameField": "/name",
+    "sshKeysField": "/elastic-ip",
+    "sshKeyKind": "none",
+    "createTemplate": {
+      "ImageId": "{image}",
+      "InstanceType": "{plan}",
+      "MinCount": 1,
+      "MaxCount": 1,
+      "UserData": "{userData:base64}",
+      "BlockDeviceMapping": [
+        {
+          "DeviceName": "/dev/xvda",
+          "Ebs": {
+            "VolumeSize": 8,
+            "VolumeType": "gp3",
+            "DeleteOnTermination": true
+          }
+        }
+      ],
+      "MetadataOptions": {
+        "HttpTokens": "required",
+        "HttpEndpoint": "enabled"
+      },
+      "tagSpecification": [
+        {
+          "ResourceType": "instance",
+          "Tag": [
+            {
+              "Key": "{labelKey}",
+              "Value": "{labelValue}"
+            },
+            {
+              "Key": "Name",
+              "Value": "{name}"
+            },
+            {
+              "Key": "mcbp-owner",
+              "Value": "{owner}"
+            },
+            {
+              "Key": "mcbp-lease",
+              "Value": "{lease}"
+            }
+          ]
+        },
+        {
+          "ResourceType": "volume",
+          "Tag": [
+            {
+              "Key": "{labelKey}",
+              "Value": "{labelValue}"
+            },
+            {
+              "Key": "mcbp-owner",
+              "Value": "{owner}"
+            },
+            {
+              "Key": "mcbp-lease",
+              "Value": "{lease}"
+            }
+          ]
+        }
+      ]
+    },
+    "ownerMarkerFormat": "m{digest:62}",
+    "marker": "label-list",
+    "markerPath": "/tagSet/item",
+    "labelListPath": "/tagSet/item",
+    "createLabelListPath": "/tagSpecification/0/Tag",
+    "createLabelKeyField": "/Key",
+    "createLabelValueField": "/Value",
+    "labelKeyField": "/key",
+    "labelValueField": "/value",
+    "createRule": "none",
+    "volumeSizeField": "/Size",
+    "networkField": "/NetworkInterface",
+    "networkFields": [],
+    "volumeServerField": "/InstanceId",
+    "actionFields": {},
+    "createRequired": [
+      {
+        "field": "/BillingTerm",
+        "equals": 1
+      }
+    ]
+  },
+  "receipt": {
+    "root": "/server",
+    "id": "/instanceId",
+    "name": "/name",
+    "addresses": [
+      "/privateIpAddress",
+      "/ipAddress"
+    ],
+    "status": "/instanceState/name"
+  },
+  "lease": {
+    "marker": "label-list",
+    "selector": null,
+    "selectorDelimiter": "=",
+    "serverCollection": "/servers",
+    "serverIdPattern": "i-[a-f0-9]{8,17}",
+    "serverIdType": "string",
+    "rowIdField": "/instanceId",
+    "createRoot": null,
+    "planField": "/InstanceType",
+    "excludedPlanPrefix": null,
+    "pagination": {
+      "kind": "none"
+    },
+    "maxPages": 1,
+    "responseStyle": "nested"
+  },
+  "teardown": {
+    "ownership": {
+      "pathTemplate": "/servers/{id}",
+      "pointer": "/server/tagSet/item",
+      "kind": "label-list",
+      "key": "mcbp-lease"
+    },
+    "steps": [
+      {
+        "method": "DELETE",
+        "pathTemplate": "/servers/{id}",
+        "action": "TerminateInstances",
+        "expectStatus": [
+          200,
+          404
+        ],
+        "waitFor": {
+          "pathTemplate": "/servers/{id}",
+          "pointer": "/server/instanceState/name",
+          "equals": "terminated",
+          "timeoutSeconds": 600,
+          "intervalSeconds": 15
+        },
+        "stateConflict": {
+          "statuses": [
+            404
+          ],
+          "pathTemplate": "/servers/{id}",
+          "pointer": "/server/instanceState/name",
+          "equals": "terminated"
+        }
+      }
+    ],
+    "absence": {
+      "kind": "status",
+      "pathTemplate": "/servers/{id}",
+      "expectStatus": 404,
+      "terminalStates": {
+        "pointer": "/server/instanceState/name",
+        "values": [
+          "terminated"
+        ]
+      }
+    }
+  },
+  "queryApi": {
+    "path": "/",
+    "common": {
+      "Version": "2016-11-15"
+    },
+    "actionParam": "Action",
+    "actions": {
+      "create": "RunInstances",
+      "read": "DescribeInstances",
+      "list": "DescribeInstances",
+      "delete": "TerminateInstances",
+      "imageRead": "DescribeImages"
+    },
+    "ids": {
+      "read": "InstanceId.1",
+      "delete": "InstanceId.1",
+      "imageRead": "ImageId.1"
+    },
+    "nameTag": {
+      "pointer": "/tagSpecification/0/Tag",
+      "key": "Name",
+      "keyField": "/Key",
+      "valueField": "/Value"
+    },
+    "rows": {
+      "single": {
+        "create": "/RunInstancesResponse/instancesSet/item/0",
+        "read": "/DescribeInstancesResponse/reservationSet/item/0/instancesSet/item/0"
+      },
+      "list": [
+        {
+          "pointer": "/DescribeInstancesResponse/reservationSet/item",
+          "rows": "/instancesSet/item"
+        }
+      ],
+      "nameTag": {
+        "pointer": "/tagSet/item",
+        "key": "Name",
+        "keyField": "/key",
+        "valueField": "/value"
+      },
+      "image": {
+        "pointer": "/DescribeImagesResponse/imagesSet/item/0",
+        "id": "/imageId",
+        "public": "/isPublic"
+      }
+    },
+    "errors": {
+      "code": "/Response/Errors/Error/Code",
+      "notFound": [
+        "InvalidInstanceID.NotFound",
+        "NotFound"
+      ]
+    },
+    "lists": [
+      "item"
+    ]
+  }
+}

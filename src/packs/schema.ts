@@ -1,0 +1,1309 @@
+import { z } from 'zod';
+import { isPointer } from '../pointer';
+
+/**
+ * A pack pattern must compile, and must not nest a quantifier inside a quantified group
+ * (the `(a+)+b` shape): a hostile or careless pack would otherwise turn one provider
+ * response into an unbounded backtracking search inside the relay.
+ */
+function redosProne(source: string) {
+  // A group that contains an UNBOUNDED quantifier and is itself repeated unbounded, e.g.
+  // (a+)+, (a*)* or (?:ab+){2,}. Bounded repetitions such as (?:/[0-9]{0,15})? are fine.
+  return /\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,\})(?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,\})/.test(
+    source,
+  );
+}
+const pattern = z.string().min(1).max(512).refine((value) => !redosProne(value), 'Pattern can backtrack exponentially').refine((value) => {
+  try { new RegExp(`^(?:${value})$`); return true; } catch { return false; }
+}, 'Invalid regular expression');
+/** A location inside JSON data must be an RFC 6901 pointer, never a flat key. */
+const pointer = z.string().refine((value) => value !== '' && isPointer(value), 'Invalid JSON pointer');
+/**
+ * A location inside a provider *response*. Several providers answer with the resource or
+ * the row array itself, so the empty pointer (the whole document) is valid here.
+ */
+const responsePointer = z.string().refine((value) => isPointer(value), 'Invalid JSON pointer');
+const pointers = z.array(pointer);
+const statusList = z.array(z.number().int().min(100).max(599)).min(1);
+const scalar = z.union([z.string(), z.number(), z.boolean()]);
+/**
+ * A path may contain only the placeholders the executor can fill in, and must be a
+ * canonical pathname: no traversal, dot segments, query, fragment, backslash or
+ * percent-encoded separators. Query parameters belong in the structured `query` field.
+ */
+const pathTemplate = z.string().min(1).refine((value) => {
+  if (!value.startsWith('/') || value.startsWith('//') || value.includes('//')) return false;
+  if (/[\\?#]/.test(value) || value.includes('..')) return false;
+  // Reject percent-encoded '.', '/', '?' and '#' in either case.
+  if (/%(?:2e|2f|3f|23)/i.test(value)) return false;
+  if (/[\s\x00-\x1f\x7f]/.test(value)) return false;
+  // `{region}` is filled with one bounded, URL-safe token, exactly like an identifier,
+  // and `{op}` is one bounded opaque operation id.
+  return !/[{}]/.test(
+    value
+      .replaceAll('{id}', '')
+      .replaceAll('{item}', '')
+      .replaceAll('{region}', '')
+      .replaceAll('{op}', ''),
+  );
+}, 'Invalid path template');
+const uses = (value: string, name: 'id' | 'item') => value.includes(`{${name}}`);
+
+const pagination = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('none') }).strict(),
+  z.object({
+    kind: z.literal('page-number'),
+    pageParam: z.string().min(1),
+    perPageParam: z.string().min(1).nullable(),
+    perPage: z.number().int().positive().max(200),
+    totalPagesPointer: pointer.nullable().optional(),
+    totalRowsPointer: pointer.nullable().optional(),
+    nextPointer: pointer.nullable().optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal('offset-limit'),
+    offsetParam: z.string().min(1),
+    limitParam: z.string().min(1),
+    limit: z.number().int().positive().max(200),
+  }).strict(),
+  z.object({
+    kind: z.literal('cursor-link'),
+    nextLinkPointer: pointer,
+    /** Query parameters a continuation may change; every other parameter must match. */
+    cursorParams: z.array(z.string().min(1)).min(1),
+  }).strict(),
+  /**
+   * A cursor the caller passes back as a query parameter: page one is the initial
+   * collection, and each continuation carries the token read from `nextTokenPointer`
+   * (a null, missing or empty token is the end of the walk).
+   */
+  z.object({
+    kind: z.literal('cursor-token'),
+    tokenParam: z.string().min(1).max(64),
+    nextTokenPointer: pointer,
+    limitParam: z.string().min(1).max(64).nullable().optional(),
+    limit: z.number().int().positive().max(200).nullable().optional(),
+  }).strict(),
+]);
+
+const markerKind = z.enum(['labels', 'label-list', 'tags', 'name']);
+
+/**
+ * How a teardown step proves an item belongs to the lease before deleting it. A `name`
+ * marker carries the lease identity in the row's name field, so it names no key.
+ */
+const ownership = z.object({
+  pathTemplate,
+  pointer,
+  kind: markerKind,
+  key: z.string().min(1).optional(),
+  /** Query parameters for the ownership read; a value may carry `{region}`. */
+  query: z.record(z.string().max(256)).optional(),
+}).strict()
+  .refine((value) => uses(value.pathTemplate, 'item') && !uses(value.pathTemplate, 'id'), 'Ownership checks address one item')
+  .refine((value) => value.kind === 'name' || value.key !== undefined, 'Marker checks name their key');
+
+const waitFor = z.object({
+  pathTemplate,
+  pointer,
+  equals: scalar,
+  timeoutSeconds: z.number().int().positive().max(3600),
+  intervalSeconds: z.number().int().positive().max(300),
+}).strict()
+  .refine((value) => value.intervalSeconds <= value.timeoutSeconds, 'Interval exceeds timeout')
+  .refine((value) => uses(value.pathTemplate, 'id') && !uses(value.pathTemplate, 'item'), 'Wait paths address the server');
+
+const serverOwnership = z.object({
+  pathTemplate,
+  pointer,
+  kind: markerKind,
+  key: z.string().min(1).optional(),
+  /** Query parameters for the ownership read; a value may carry `{region}`. */
+  query: z.record(z.string().max(256)).optional(),
+}).strict()
+  .refine((value) => uses(value.pathTemplate, 'id') && !uses(value.pathTemplate, 'item'), 'Ownership checks address the server')
+  .refine((value) => value.kind === 'name' || value.key !== undefined, 'Marker checks name their key');
+
+/** A step may accept a provider state-conflict status only while the server is already settled. */
+const stateConflict = z.object({
+  statuses: statusList,
+  pathTemplate,
+  pointer,
+  equals: scalar,
+}).strict().refine((value) => uses(value.pathTemplate, 'id') && !uses(value.pathTemplate, 'item'), 'State checks address the server');
+
+const forEach = z.object({
+  fromStep: z.number().int().nonnegative(),
+  pointer,
+  /** `array` (default) iterates the rows; `object-values` iterates a keyed object's values. */
+  sourceKind: z.enum(['array', 'object-values']).optional(),
+  /** Object-map sources skip their bookkeeping keys (for example `slice_0`). */
+  skipKeyPrefix: z.string().min(1).max(64).optional(),
+  idPointer: pointer.nullable(),
+  ownership,
+}).strict();
+
+const teardownStep = z.object({
+  method: z.enum(['GET', 'POST', 'PUT', 'DELETE']),
+  pathTemplate,
+  query: z.record(z.string().max(256)).optional(),
+  body: z.record(z.unknown()).optional(),
+  /** The native action for a query API pack; inferred from the path when absent. */
+  action: z.string().min(1).optional(),
+  expectStatus: statusList,
+  waitFor: waitFor.optional(),
+  stateConflict: stateConflict.optional(),
+  forEach: forEach.optional(),
+}).strict().superRefine((step, ctx) => {
+  const fail = (message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, message });
+  if (step.waitFor && step.forEach) fail('Conflicting step directives');
+  if (step.forEach) {
+    if (!uses(step.pathTemplate, 'item') || uses(step.pathTemplate, 'id')) fail('forEach paths address one item');
+    if (step.body) fail('forEach steps use the stored recipe body only');
+  } else if (!uses(step.pathTemplate, 'id') || uses(step.pathTemplate, 'item')) {
+    fail('Step paths address the server');
+  }
+});
+
+const absence = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('status'),
+    pathTemplate,
+    query: z.record(z.string().max(256)).optional(),
+    expectStatus: z.literal(404),
+    /**
+     * A read that answers `200` with a terminal state (a tombstone row) is absence too;
+     * any other live state keeps failing closed as `provider_delete_pending`.
+     */
+    terminalStates: z.object({ pointer, values: z.array(z.string().min(1).max(64)).min(1) }).strict().optional(),
+  }).strict(),
+  z.object({ kind: z.literal('marker-list-empty'), pathTemplate, expectStatus: z.literal(404) }).strict(),
+]);
+
+/**
+ * A collection that names the server id it references. When the ownership read finds the
+ * server in one of them and the ledger cannot prove it created that item, the teardown
+ * halts instead of deleting a server that rides a dependency it does not own.
+ */
+const teardownGuard = z.object({
+  pathTemplate,
+  query: z.record(z.string().max(256)).optional(),
+  collectionPointer: responsePointer,
+  serverIdPointer: pointer,
+}).strict();
+
+/** An optional read that can adopt an unledgered dependency when the provider proves the binding. */
+const adoptIf = z.object({
+  pathTemplate,
+  checks: z
+    .array(
+      z
+        .object({
+          pointer,
+          equals: scalar.optional(),
+          equalsServer: z.literal(true).optional(),
+        })
+        .strict()
+        .refine(
+          (check) => (check.equals === undefined) !== (check.equalsServer === undefined),
+          'Missing or conflicting expected value',
+        ),
+    )
+    .min(1),
+})
+  .strict()
+  .refine(
+    (value) => uses(value.pathTemplate, 'item') && !uses(value.pathTemplate, 'id'),
+    'Adoption checks address one item',
+  );
+
+const teardown = z.object({
+  /** Re-read the exact server before every mutating step and require the live lease marker. */
+  ownership: serverOwnership.optional(),
+  /** Pack-declared dependencies a native delete would cascade into; each must be owned. */
+  cascade: z
+    .array(
+      z.object({ pointer, kind: z.string().min(1), adoptIf: adoptIf.optional() }).strict(),
+    )
+    .min(1)
+    .optional(),
+  /**
+   * A billable dependency the pack leaves in place on purpose, with the reason. Today this
+   * is a declaration only: the teardown interpreter and the receipt do not read it, and the
+   * relay still does not delete the kind. Its job is to make the intent reviewable and to
+   * satisfy `billableClosureGaps` (checked by `scripts/check-relay-pack-closure.mjs`) so an
+   * uncovered billable kind cannot pass as covered. A pack that sets it is rejected by a
+   * relay older than this field (`teardown` is `.strict()`), so publish the pack and the
+   * relay upgrade together.
+   */
+  retained: z
+    .array(z.object({ kind: z.string().min(1), reason: z.string().min(20) }).strict())
+    .min(1)
+    .optional(),
+  steps: z.array(teardownStep).min(1),
+  /** Collections whose members name the server; an unowned member halts the teardown. */
+  guards: z.array(teardownGuard).min(1).optional(),
+  absence,
+}).strict().superRefine((value, ctx) => {
+  if (!uses(value.absence.pathTemplate, 'id') || uses(value.absence.pathTemplate, 'item'))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Absence paths address the server' });
+  for (const [index, guard] of (value.guards ?? []).entries())
+    if (uses(guard.pathTemplate, 'id') && !uses(guard.pathTemplate, 'item'))
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Guard collections are not per-server reads',
+        path: ['guards', index],
+      });
+  value.steps.forEach((step, index) => {
+    if (step.forEach && step.forEach.fromStep >= index)
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'forEach sources an earlier step',
+        path: ['steps', index, 'forEach', 'fromStep'],
+      });
+  });
+});
+
+/* ==========================================================================
+ * Auth families (relay-auth-families section).
+ *
+ * `endpoint.auth` describes how one request is authorized. The variants are
+ * protocol families, never providers: every provider whose API uses the family is
+ * then pack-only. Every secret is a *name* resolved from the relay's own secret
+ * configuration; a pack never carries a credential value.
+ *
+ * Legacy packs keep `authHeader`/`authPrefix`/`authStyle`; the schema accepts
+ * exactly one of the two forms so an existing pack hash is unchanged.
+ * ========================================================================== */
+
+/** A named secret slot, resolved by the relay from `CLOUD_API_SECRETS`. */
+const secretName = z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,63}$/, 'Invalid secret name');
+const authHeaderName = z.string().regex(/^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/, 'Invalid header name');
+const authMethods = z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
+/**
+ * The named parts a signing template may interpolate. Every other `{...}` token is
+ * refused, so a pack cannot smuggle code or a provider-specific rule into the signer.
+ */
+const templateParts = new Set([
+  'method', 'path', 'action', 'query', 'queryValues', 'queryNames', 'target', 'fullUrl',
+  'body', 'bodySha256', 'contentMd5', 'contentType', 'date', 'amzDate', 'dateStamp',
+  'timestamp', 'timestampMs', 'nonce', 'req', 'signature', 'credential',
+]);
+/** A local name a pack uses inside `{secret.<name>}`; never a value, never a header. */
+const localName = z.string().regex(/^[a-z][a-z0-9_]{0,31}$/, 'Invalid template secret name');
+/**
+ * Headers a pack may never set. `authorization` is the family's own credential header and
+ * is allowed only when the template derives it from a signature or a secret; `host`,
+ * cookies and forwarding headers would let a pack redirect or impersonate the transport.
+ */
+const forbiddenHeader = /^(?:host|cookie|set-cookie|content-length|transfer-encoding|connection|__proto__|x-forwarded-|forwarded$)/i;
+const headerNameValue = z.string().min(1).max(512);
+/** A prefix is concatenated into a header value, so it may only carry printable ASCII. */
+const authPrefix = z.string().max(64).regex(/^[\x20-\x7e]*$/, 'Invalid auth prefix');
+const templateToken = /\{([A-Za-z0-9.]+)\}/g;
+/** A secret slot reference inside a template: `{secret.<name>}`. */
+const secretReference = /^secret\.([A-Za-z][A-Za-z0-9_]{0,63})$/;
+
+function invalidTemplate(
+  value: string,
+  secrets: readonly string[],
+  allowSignature = false,
+): string | null {
+  for (const match of value.matchAll(templateToken)) {
+    const name = match[1]!;
+    const secret = secretReference.exec(name);
+    if (secret) {
+      if (!secrets.includes(secret[1]!)) return `Unknown secret ${name}`;
+      continue;
+    }
+    if (name === 'signature') {
+      if (!allowSignature) return 'The signature is not available in this part';
+      continue;
+    }
+    if (!templateParts.has(name)) return `Unknown template part ${name}`;
+  }
+  return null;
+}
+
+/**
+ * Request signing with a bounded template: the material is the declared parts joined by
+ * the declared separator, hashed with HMAC-SHA1/256/512 or as a plain digest, and the
+ * encoded value is interpolated into the declared headers. Covers signed-timestamp
+ * schemes, TKAuth-style canonical lines, OVH-style digests and HMAC query signers.
+ */
+const signedAuth = z.object({
+  kind: z.literal('hmac'),
+  algorithm: z.enum(['sha1', 'sha256', 'sha512']),
+  /** `keyed` is HMAC with a secret key; `digest` is a plain hash of the material. */
+  mode: z.enum(['keyed', 'digest']),
+  /** Named slots this scheme uses, referenced as `{secret.<name>}`. */
+  secrets: z.record(localName, secretName).refine((value) => Object.keys(value).length > 0, 'At least one secret'),
+  /** The slot used as the HMAC key; null for a plain digest. */
+  key: z.string().nullable(),
+  /** Some schemes base64-decode the key before use (TKAuth). */
+  keyEncoding: z.enum(['text', 'base64']),
+  /** The signed material, in order. `''` is an empty line in a canonical string. */
+  parts: z.array(z.string().max(256)).min(1),
+  separator: z.string().max(16),
+  encoding: z.enum(['hex', 'base64']),
+  /**
+   * Where the rendered values travel: headers (the common case) or extra form fields,
+   * which is how a form-RPC API carries `req`, `nonce` and `signature`.
+   */
+  placement: z.enum(['header', 'form']),
+  /**
+   * Wrap the caller's JSON body into one form field, after merging credential parts into
+   * it. The field is available to the template as `{req}`, so a two-part credential whose
+   * second part must be rewritten into the body is expressible as data.
+   */
+  payload: z.object({
+    field: z.string().min(1).max(64),
+    /** Credential values merged into the payload before it is serialized and signed. */
+    fields: z.array(z.object({
+      field: z.string().min(1).max(64),
+      /** A slot from `secrets`. */
+      secret: z.string().min(1).max(64),
+      /** Use only this many leading characters of the secret (LunaNode's partial key). */
+      take: z.number().int().min(1).max(1024).optional(),
+    }).strict()).min(1),
+  }).strict().nullable(),
+  /** Values to set; an empty rendering omits the header or field entirely. */
+  headers: z.record(authHeaderName, headerNameValue)
+    .refine((value) => Object.keys(value).length > 0, 'At least one value'),
+  methods: z.array(authMethods).min(1),
+  /**
+   * A literal route prefix removed before `{action}` is computed, for an API whose
+   * signature covers a path suffix rather than the request path.
+   */
+  actionStrip: z.string().max(64).nullable(),
+  /** The value `{timestamp}` renders and the header that carries it, when any. */
+  timestamp: z.object({
+    header: authHeaderName.nullable(),
+    unit: z.enum(['seconds', 'milliseconds']),
+    offsetSeconds: z.number().int().min(-86_400).max(86_400).optional(),
+  }).strict().nullable(),
+}).strict();
+
+const sigv4Auth = z.object({
+  kind: z.literal('sigv4'),
+  /** The algorithm label written into the Authorization header and the string to sign. */
+  algorithm: z.enum(['AWS4-HMAC-SHA256', 'ZC2-HMAC-SHA256']),
+  /** Region and service of the credential scope; null for a scope-less variant. */
+  scope: z.object({
+    region: z.string().regex(/^[a-z0-9-]{1,32}$/),
+    service: z.string().regex(/^[a-z0-9-]{1,32}$/),
+  }).strict().nullable(),
+  /** The timestamp header and its format; `amz` is `YYYYMMDDTHHMMSSZ`, `unix` is seconds. */
+  timestamp: z.object({
+    header: authHeaderName,
+    format: z.enum(['amz', 'unix']),
+  }).strict(),
+  accessKeyId: secretName,
+  secretAccessKey: secretName,
+  /** Secret slot for an optional session token; null when the credential never expires. */
+  sessionToken: secretName.nullable(),
+  /** Send and sign `x-amz-content-sha256` (required by some services, harmless for others). */
+  contentSha256Header: z.boolean(),
+  /** The exact headers to sign; null signs every header the transport sets. */
+  signedHeaders: z.array(authHeaderName).min(1).nullable(),
+  /** The path the canonical request signs, when the API signs a fixed one; null uses the URL. */
+  canonicalPath: z.string().min(1).max(256).nullable(),
+}).strict();
+
+const jwtExchangeAuth = z.object({
+  kind: z.literal('oauth-jwt-exchange'),
+  /** Secret slot holding the service-account JSON (client_email + private_key). */
+  serviceAccount: secretName,
+  tokenUrl: z.string().url().refine((value) => {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password && !url.hash;
+  }, 'Token URL must be https'),
+  /** `scope` claim value; null sends only the audience (some token services). */
+  scope: z.string().min(1).max(1024).nullable(),
+  /** `aud` claim value; null defaults to the token URL. */
+  audience: z.string().min(1).max(1024).nullable(),
+  assertionSeconds: z.number().int().min(60).max(3600),
+  header: authHeaderName,
+  prefix: authPrefix,
+}).strict();
+
+const clientCredentialsAuth = z.object({
+  kind: z.literal('oauth-client-credentials'),
+  tokenUrl: z.string().url().refine((value) => {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password && !url.hash;
+  }, 'Token URL must be https'),
+  clientId: secretName,
+  clientSecret: secretName,
+  /** Where the client pair travels: HTTP Basic or the form body. */
+  clientAuth: z.enum(['basic', 'body']),
+  scope: z.string().min(1).max(1024).nullable(),
+  header: authHeaderName,
+  prefix: authPrefix,
+}).strict();
+
+/**
+ * A static API key exchanged for a short-lived bearer token: the key travels once, in a
+ * documented form body, and the API is then called with the issued token. The token URL,
+ * the grant type, the field that carries the key and any fixed extra fields are pack data,
+ * so a provider whose token service follows this shape needs no relay release.
+ *
+ * Nothing here names a provider: the pack supplies every value, and the deployment pins
+ * the token host as `TOKEN_ORIGIN`.
+ */
+const apiKeyExchangeAuth = z.object({
+  kind: z.literal('apikey-exchange'),
+  tokenUrl: z.string().url().refine((value) => {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password && !url.hash;
+  }, 'Token URL must be https'),
+  /** Secret slot holding the long-lived API key. */
+  secret: secretName,
+  /** The documented grant type sent as `grant_type`. */
+  grantType: z.string().min(1).max(256),
+  /** The form field that carries the key. */
+  keyField: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/, 'Invalid form field'),
+  /** Fixed extra form fields the token service requires (for example `response_type`). */
+  fields: z
+    .record(z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/), z.string().max(256))
+    .optional(),
+  header: authHeaderName,
+  prefix: authPrefix,
+}).strict();
+
+
+/**
+ * An OpenStack Keystone v3 token exchange. The relay signs in once, keeps the token in
+ * memory until it expires, and (when the pack says so) addresses the API at the service
+ * catalog's endpoint instead of the identity origin.
+ */
+const keystoneAuth = z.object({
+  kind: z.literal('keystone-v3'),
+  /** Secret slot holding `{username, password, project, userDomain?, projectDomain?}`. */
+  secret: secretName,
+  tokenPath: z.string().min(1).refine((value) =>
+    value.startsWith('/') &&
+    !value.startsWith('//') &&
+    !/[\\@?#\s]/.test(value) &&
+    !value.split('/').includes('..') &&
+    !/%(?:2e|2f|5c|40|3f|23)/i.test(value),
+  'Invalid token path'),
+  /** Where the issued token is read: the response header or a JSON pointer. */
+  subjectTokenHeader: authHeaderName,
+  /** The header every service request sends the token in. */
+  header: authHeaderName,
+  prefix: authPrefix,
+  /** JSON pointer to the token expiry inside the token response body. */
+  expiresAt: pointer,
+  /** Which catalog service addresses the API after sign-in. */
+  serviceType: z.string().min(1),
+  interface: z.enum(['public', 'internal']),
+  region: z.string().min(1).nullable(),
+  /** Address API calls at the catalog endpoint instead of the pack origin. */
+  catalogOrigin: z.boolean(),
+  /**
+   * The catalog origins this pack expects. The control plane emits them as the relay's
+   * deployment pin (`CATALOG_ORIGINS`); they are part of the pack digest the customer
+   * reviews, never a runtime choice.
+   */
+  catalogOrigins: z.array(z.string().url().refine((value) => {
+    const url = new URL(value);
+    return url.protocol === 'https:' && url.origin === value && !url.username && !url.password;
+  })).max(8).optional(),
+}).strict();
+
+const endpointAuth = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('bearer'),
+    secret: secretName,
+    header: authHeaderName,
+    prefix: authPrefix,
+  }).strict(),
+  /** `Basic base64(user:password)` from one secret slot. */
+  z.object({ kind: z.literal('basic'), secret: secretName, header: authHeaderName }).strict(),
+  signedAuth,
+  sigv4Auth,
+  jwtExchangeAuth,
+  clientCredentialsAuth,
+  apiKeyExchangeAuth,
+  keystoneAuth,
+]);
+
+/** The authorization a pack declares; the relay maps the legacy endpoint fields onto it. */
+export type AuthConfig = z.infer<typeof endpointAuth>;
+
+/* ========================================================================== */
+
+/**
+ * A fixed-endpoint query API: every call is one request whose native action is a
+ * parameter of the body (EC2 Query and other form APIs). The relay keeps addressing
+ * its own REST-shaped routes; this block maps each interpreter operation onto one
+ * native action and normalizes the answer back into the pack's row shape. All of it
+ * is data, so a provider of the family needs no relay change.
+ */
+const queryTag = z.object({
+  pointer,
+  key: z.string().min(1),
+  keyField: pointer,
+  valueField: pointer,
+}).strict();
+
+const queryApi = z.object({
+  /** The one request path the native API accepts. */
+  path: z.string().min(1).refine((value) =>
+    value.startsWith('/') &&
+    !/[?#\\]/.test(value) &&
+    !value.includes('..') &&
+    !value.includes('//') &&
+    // The URL parser strips whitespace and control characters, so `"/\t//host"` would
+    // resolve off-origin. Same rule as `pathTemplate`.
+    !/[\s\x00-\x1f\x7f]/.test(value),
+  'Invalid query path'),
+  /** Parameters sent on every request, for example `{ "Version": "2016-11-15" }`. */
+  common: z.record(
+    z.string().regex(/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/, 'Invalid parameter name'),
+    z.string().max(256),
+  ).optional(),
+  /** The parameter that carries the native action name. */
+  actionParam: z.string().min(1),
+  /** Interpreter operation to native action name. */
+  actions: z.object({
+    create: z.string().min(1),
+    read: z.string().min(1),
+    list: z.string().min(1),
+    delete: z.string().min(1),
+    imageRead: z.string().min(1),
+  }).strict(),
+  /** The parameter that carries the addressed native identifier, per operation. */
+  ids: z.object({
+    read: z.string().min(1),
+    delete: z.string().min(1),
+    imageRead: z.string().min(1),
+  }).strict(),
+  /** Where a create body carries the server name, when it is a tag rather than a field. */
+  nameTag: queryTag.nullable(),
+  /** Where the native answer carries its rows and how one row is normalized. */
+  rows: z.object({
+    single: z.object({ create: pointer, read: pointer }).strict(),
+    /** List elements, and per element the inner row array (null when the element is the row). */
+    list: z.array(z.object({ pointer, rows: pointer.nullable() }).strict()).min(1),
+    /** Copy one tag value into `name` so the reservation name matches the native row. */
+    nameTag: queryTag.nullable(),
+    /** One image answer, for the public-image check. */
+    image: z.object({ pointer, id: pointer, public: pointer }).strict(),
+  }).strict(),
+  /** Where a failed call names its native error code, and the codes that mean absence. */
+  errors: z.object({ code: pointer, notFound: z.array(z.string().min(1)).min(1) }).strict(),
+  /** Element names the XML decoder always treats as arrays, even with a single entry. */
+  lists: z.array(z.string().min(1)).min(1),
+}).strict();
+
+/**
+ * The closed set of action classes a pack must assign to every native action. The tuple is
+ * duplicated in `actionClasses` (src/policy.ts) so the relay can type a class without a
+ * runtime import cycle; both lists are exercised by the pack-validation tests.
+ */
+const actionClass = z.enum(['power', 'rebuild', 'console', 'rescue', 'password', 'iso', 'disk']);
+
+/**
+ * A pack action and the class that decides how the relay may treat it. The class is part
+ * of the pinned pack payload, so reclassifying an action changes the pack hash the
+ * customer compared and applied.
+ */
+const serverAction = z
+  .object({
+    command: z.string().min(1),
+    class: actionClass,
+    /** The native verb's method; default `POST`. */
+    method: z.enum(['POST', 'PUT']).optional(),
+    /**
+     * A route suffix after the server id for APIs that do not use `/actions/<verb>`,
+     * for example `/reboots`; it replaces the command segment.
+     */
+    subpath: z.string().regex(/^\/[a-z0-9][a-z0-9_-]{0,63}$/, 'Invalid action subpath').optional(),
+  })
+  .strict();
+
+/** Data validated at module load before it can authorize any request. */
+export const policyPackSchema = z.object({
+  id: z.string().min(1), version: z.string().regex(/^\d+\.\d+\.\d+$/),
+  licence: z.string().min(1),
+  policy: z.object({
+    read: z.array(pattern).min(1),
+    /** Empty when the pack does not advertise native volume management. */
+    volumeCreate: pointers,
+    serverAction: z.array(serverAction).min(1),
+    create: pointers.min(1),
+    /**
+     * Native firewall routes. Writes are restricted to firewalls whose name is a
+     * MonoVPS key (`mcbp-egress-<32 hex>` for a shared egress firewall, `mcbp-fw-<32 hex>` for a native one), so a shared per-policy firewall survives a
+     * lease and a customer can never rewrite an unrelated account firewall.
+     */
+    firewall: z.object({
+      path: z.string().min(1),
+      idPattern: pattern,
+      namePattern: pattern,
+      /** Envelope of one firewall in a native read response. */
+      root: pointer,
+      /** Native label key a firewall uses to select members (Hetzner); null when tag-based. */
+      labelKey: z.string().min(1).nullable(),
+      /**
+       * The one native membership form a firewall may carry. `{selector}` is replaced
+       * with `<labelKey>=<firewall name>`; null for providers that attach by tag.
+       */
+      membershipTemplate: z.record(z.unknown()).nullable(),
+      /** Body fields that carry membership on create/actions and on removals. */
+      applyField: pointer.nullable(),
+      removeField: pointer.nullable(),
+      /** Tag-based attach: the tag list field and the direct-target id field to forbid. */
+      tagField: pointer.nullable(),
+      targetIdField: pointer.nullable(),
+      /** Tag-resources sub-route and its body/row pointers. */
+      resourcesPath: z.string().min(1).nullable(),
+      resourcesField: pointer.nullable(),
+      resourceIdField: pointer.nullable(),
+      resourceTypeField: pointer.nullable(),
+      resourceType: z.string().min(1).nullable(),
+      /** Fields a firewall create or full-update body may carry. */
+      create: pointers.min(1),
+      update: pointers.min(1),
+      /** Per native action name, the body fields it may carry. */
+      actions: z.record(pointers),
+      /** Server create fields that attach an existing firewall. */
+      attach: pointers,
+      /** Tag collection the provider needs before a tag-based firewall attaches. */
+      tag: z.object({ path: z.string().min(1), namePattern: pattern }).strict().optional(),
+    }).strict().optional(),
+  }).strict().superRefine((policy, ctx) => {
+    const seen = new Set<string>();
+    for (const action of policy.serverAction) {
+      if (seen.has(action.command))
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Duplicate action ${action.command}`,
+        });
+      seen.add(action.command);
+    }
+  }),
+  endpoint: z.object({
+    origin: z.string().url().refine((value) => {
+      const url = new URL(value);
+      return url.protocol === 'https:' && url.origin === value && !url.username && !url.password;
+    }),
+    /**
+     * The released relays this pack is proven on. A pack that uses a later capability
+     * names it here; the control plane compares it with the docs' release floors.
+     */
+    minimumLeaseVersion: z.enum(['1.0.0', '1.1.0', '1.2.0', '1.3.0', '1.4.0', '1.5.0', '1.6.0', '2.0.0', '2.1.0', '2.2.0', '2.3.0']),
+    /** Legacy single-credential form; accepted so an installed pack hash is unchanged. */
+    authHeader: authHeaderName.optional(), authPrefix: authPrefix.optional(),
+    authStyle: z.enum(['bearer', 'basic']).optional(),
+    /** The auth family; exactly one of this and the legacy triple is present. */
+    auth: endpointAuth.optional(),
+    /**
+     * Parameters every upstream request carries, in the pack's own spelling (an API that
+     * versions itself with a required query parameter). The pack's value wins: each is
+     * present exactly once on every upstream URL, replacing any caller copy and any copy
+     * a provider's pagination link carries, and no parameter is ever sent twice.
+     *
+     * Precedence, pinned by `oss/byok-relay/test/ibm-pack.test.mjs`: the pack wins. A
+     * declared parameter is written once with the pack's value, after any caller copy
+     * and any copy in a provider pagination link is removed, so a caller who names it
+     * (`…?version=`) never reaches the provider with another value and no parameter is
+     * ever sent twice. The body is never inspected, and a query-API pack builds its own
+     * body, so a declared name is present on every request of a REST pack — the property
+     * an API with a mandatory version parameter needs.
+     */
+    query: z
+      .record(z.string().regex(/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/, 'Invalid parameter name'), z.string().max(256))
+      .optional(),
+    /** How the interpreter's JSON body is sent upstream. */
+    bodyEncoding: z.enum(['json', 'form']).optional(),
+    /** How an upstream body is decoded before the interpreter reads it. */
+    responseEncoding: z.enum(['json', 'xml']).optional(),
+  }).strict().superRefine((value, ctx) => {
+    const legacy = [value.authHeader, value.authPrefix, value.authStyle].filter(
+      (item) => item !== undefined,
+    );
+    if (value.auth !== undefined) {
+      if (legacy.length !== 0)
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Declare auth or the legacy fields, not both' });
+    } else if (legacy.length !== 3) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Endpoint auth is incomplete' });
+    }
+    if (value.responseEncoding === 'xml' && value.bodyEncoding !== 'form')
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'XML answers belong to a form API' });
+    if (
+      value.auth?.kind === 'oauth-jwt-exchange' &&
+      value.auth.audience !== null &&
+      value.auth.audience !== value.auth.tokenUrl
+    )
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'The assertion audience must be the token URL',
+      });
+    if (value.auth?.kind === 'hmac') {
+      const auth = value.auth;
+      const names = Object.keys(auth.secrets);
+      const problems = [
+        ...auth.parts.map((part) => invalidTemplate(part, names)),
+        ...Object.values(auth.headers).map((header) => invalidTemplate(header, names, true)),
+      ].filter((problem): problem is string => problem !== null);
+      if (auth.mode === 'keyed' && (auth.key === null || !names.includes(auth.key)))
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Keyed signing needs a declared key slot' });
+      if (auth.key !== null && !names.includes(auth.key))
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Unknown key slot' });
+      if (auth.placement === 'form' && auth.payload === null && value.bodyEncoding !== 'form')
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Form-placed signing needs form bodies' });
+      // A plain digest must hash something that is not only the secret material.
+      if (auth.mode === 'digest' && auth.parts.every((part) => part.includes('{secret.')))
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'A digest needs a non-secret part' });
+      for (const [name, template] of Object.entries(auth.headers)) {
+          if (forbiddenHeader.test(name))
+            ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Header ${name} is reserved` });
+          if (
+            name.toLowerCase() === 'authorization' &&
+            !template.includes('{signature}') &&
+            !template.includes('{secret.')
+          )
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: 'Authorization must be derived from the signature or a secret',
+            });
+      }
+      if (auth.payload !== null) {
+        if (auth.placement !== 'form')
+          ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'A payload envelope needs form placement' });
+        if (!auth.parts.includes('{req}'))
+          ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'A payload envelope must be signed as {req}' });
+        for (const field of auth.payload.fields)
+          if (!names.includes(field.secret))
+            ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Unknown payload secret slot' });
+      }
+      if (problems.length > 0)
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: problems[0]! });
+    }
+  }),
+  runtime: z.object({
+    leaseOnly: z.object({
+      noQuery: z.array(z.string().startsWith('/')), anyQuery: z.array(z.string().startsWith('/')),
+      sentinelPath: z.string().startsWith('/').nullable(), keyNameLookup: z.boolean(),
+      catalogPath: z.string().startsWith('/').nullable(), imagePattern: pattern.nullable(),
+    }).strict(),
+    ownershipStyle: markerKind, trackPrimaryIps: z.boolean(),
+    /** Whether this pack exposes native volume management routes. */
+    volumes: z.boolean(),
+    /**
+     * Field paths that carry console or root-password material in provider reads. The
+     * relay removes every match at any depth unless `ALLOW_CONSOLE=true`, so the answer
+     * shape cannot hide one. Empty means the provider reads carry none.
+     */
+    consoleFields: pointers,
+    checkVolumeRegion: z.boolean(), suppressionFingerprint: z.string().min(1).nullable(),
+    imageRule: z.enum(['type-in', 'public-flag', 'template', 'catalog-list']), imagePath: z.string().startsWith('/'),
+    /**
+     * The native image identifier shape (a namespaced slug when images are not numeric).
+     * Null or absent keeps the numeric default. `responsePointer` also accepts a bare
+     * body root, so a pack that answers with the resource itself declares `''`.
+     */
+    imageIdPattern: pattern.nullable().optional(),
+    imageRoot: responsePointer.nullable().optional(), imageChecks: z.array(z.object({
+      pointer,
+      /**
+       * The row's value must be exactly this scalar, or one of these scalars. A live
+       * catalog often has no boolean `public` flag, so the one field a pack can certify a
+       * server image on is a named family (`distribution: "debian"`), and a list is how it
+       * excludes another family in the same catalog (`"civo-k3s-alpine"`).
+       */
+      equals: scalar.optional(),
+      in: z.array(scalar).min(1).max(64).optional(),
+    }).strict()
+      .refine((check) => (check.equals === undefined) !== (check.in === undefined), 'An image check carries equals or in, never both')).min(1).optional(),
+    /**
+     * The row's own id inside a `catalog-list` answer; `imageIdField` defaults to `/id`.
+     * A `template` image document names itself in the same field, and the relay also
+     * accepts a resource URL whose last path segment is that id (an API's self-link).
+     */
+    imageIdField: pointer.optional(),
+    sentinelRequired: z.boolean(),
+    accountAlias: z.string().startsWith('/').nullable(), accountPath: z.string().startsWith('/').nullable(),
+    metricsPath: z.string().startsWith('/').nullable(),
+    dependencyPattern: pattern,
+    /** Native list/read shape of each resource kind the relay exposes. */
+    resources: z.array(z.object({
+      kind: z.string().min(1),
+      /** Relative native collection route, without query or fragment. */
+      route: z.string().min(1).refine((value) =>
+        value.startsWith('/') && !/[?#\\]/.test(value) && !value.includes('..') && !value.includes('//'),
+      'Invalid resource route'),
+      /** Pointer to the row array inside a provider list response. */
+      collection: responsePointer,
+      /** Pointer to the row array the relay returns to the caller. */
+      response: responsePointer,
+      /** Pointer to the native identity of one row. */
+      rowId: pointer,
+      /** Marker list pointer when this kind's labels differ from the server shape. */
+      labelPath: pointer.optional(),
+      operations: z.array(z.enum(['list', 'read'])).min(1),
+    }).strict()).min(1),
+    dependencies: z.array(z.object({
+      kind: z.string().min(1), requireMarker: z.boolean(),
+      matches: z.array(z.object({
+        strategy: z.enum(['field', 'array', 'owner', 'tag', 'targets']),
+        field: pointer, serverField: pointer.optional(),
+        typeField: pointer.optional(), types: z.array(z.string()).optional(),
+        targetTypes: z.array(z.string()).optional(), targetServerField: pointer.optional(),
+      }).strict().refine((match) => (match.strategy !== 'owner' && match.strategy !== 'tag' || !!match.serverField) && (match.strategy !== 'targets' || !!match.typeField && !!match.targetTypes && !!match.targetServerField) && (!match.types || !!match.typeField), 'Incomplete dependency matcher')).min(1),
+    }).strict()),
+    // A provider with no separate dependent resources (IPs, volumes, snapshots) declares none.
+  }).strict().superRefine((runtime, ctx) => {
+    if (runtime.imageRule === 'template' && (runtime.imageRoot == null || !runtime.imageChecks))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Template images need a root and checks' });
+    if (runtime.imageRule === 'catalog-list' && runtime.imageRoot == null)
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'A catalog list names where its rows live' });
+    const kinds = new Set(runtime.resources.map((resource) => resource.kind));
+    if (kinds.size !== runtime.resources.length)
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Duplicate resource kind' });
+    // Volume actions and by-name resolution need one declared volume collection. A pack
+    // that does not advertise volumes (many providers have no volume API) needs none.
+    if (runtime.volumes && !kinds.has('volumes'))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Volumes need a collection' });
+    for (const dependency of runtime.dependencies)
+      if (!kinds.has(dependency.kind))
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Missing resource for ${dependency.kind}` });
+  }),
+  rules: z.object({
+    serverPath: z.string().startsWith('/'), keyPath: z.string().startsWith('/'),
+    volumePath: z.string().startsWith('/'), snapshotPath: z.string().startsWith('/'),
+    volumeId: z.enum(['numeric', 'uuid']), actionStyle: z.enum(['path', 'body', 'direct-path']),
+    ownerKey: z.string().min(1).nullable(), ownerPattern: pattern,
+    planField: pointer, /** Null when the region is carried by the endpoint origin itself. */
+    regionField: pointer.nullable(), imageField: pointer, backupsField: pointer,
+    nameField: pointer,
+    /**
+     * What the provider's plan field carries in front of the plan itself. A live wire may
+     * address a plan by a composed path (`zones/<zone>/machineTypes/<type>`) while the
+     * operator's allow-list names the bare plan (`<type>`) the catalog sells, so every
+     * comparison strips this exact prefix from the sent value before matching. A pack with
+     * no such prefix omits it and compares the field as it is.
+     */
+    planValuePrefix: z.string().max(128).optional(),
+    /**
+     * Where a row carries its primary public IPv4. A create may send an address *hint*
+     * there (`public_ip: "create"`), while every answer carries the assigned address, so a
+     * receipt reads this one field and a create needs no second spelling of it.
+     */
+    ipv4Field: pointer.optional(),
+    /**
+     * Where the create body carries the SSH key. The field may be absent (guest access
+     * arrives through cloud-init), which is what `sshKeyKind: 'none'` declares.
+     */
+    sshKeysField: pointer,
+    /**
+     * `ids` are numeric provider ids; `public-keys` are OpenSSH public keys; `opaque` are
+     * native string ids (UUIDs) validated by `sshKeyIdPattern`; `name` is one existing key
+     * taken by name; `single-opaque` is exactly one scalar opaque key; `objects` is an
+     * array of objects carrying the key under `sshKeyObjectField`; `none` sends no key.
+     */
+    sshKeyKind: z.enum(['ids', 'public-keys', 'opaque', 'name', 'single-opaque', 'objects', 'none']),
+    sshKeyIdPattern: pattern.optional(),
+    /** The field inside an `objects` SSH key entry that carries the key (default `/id`). */
+    sshKeyObjectField: pointer.optional(),
+    /** The field inside an `objects` SSH key entry that carries the key name. */
+    sshKeyObjectNameField: pointer.optional(),
+    /** A create route that is not the collection route (e.g. an order endpoint). */
+    createPath: pathTemplate.optional(),
+    /**
+     * The fixed name prefix a name-marker pack gives every server it owns. Required for a
+     * `name` marker: without it the name proves nothing, and every unlabelled server on
+     * the account would look like the relay's own.
+     */
+    ownershipNamePrefix: pattern.optional(),
+    /**
+     * The native create body for a lease. Strings may carry the placeholders the control
+     * plane fills from the lease (`{name}`, `{plan}`, `{region}`, `{image}`, `{sshKey}`,
+     * `{userData}`, `{owner}`, `{lease}`, `{labelKey}`, `{labelValue}`) with an optional
+     * `:number` / `:json` type, `{labels:object}` / `{labels:pairs}` for the request's own
+     * labels, an array element that resolves to an array is flattened, and an object of
+     * the form `{"$merge": [...]}` merges its members in order. No provider name and no
+     * provider field name lives in the control plane.
+     */
+    createTemplate: z.record(z.unknown()).optional(),
+    /** How the control plane formats its ownership marker over the SHA-256 digest. */
+    ownerMarkerFormat: z.string().min(1).optional(),
+    /**
+     * The SSH key the control plane keeps on the account to suppress a password email.
+     * `by-name` lists the pack's key collection filtered by the fixed key name;
+     * `by-fingerprint` reads the key directly at `keyPath/<fingerprint>`; `by-list` lists
+     * the whole collection (no query) and scans `listPointer`.
+     */
+    suppressionKey: z.object({
+      lookup: z.enum(['by-name', 'by-fingerprint', 'by-list']),
+      fingerprint: z.string().min(1).optional(),
+      /** Where the key rows are in a list answer (`by-name`, `by-list`; `''` is a bare list). */
+      listPointer: responsePointer.optional(),
+      /** The key row inside a read or create answer (`''` is a bare row). */
+      rootPointer: responsePointer,
+      /** Pointers inside one key row. */
+      idField: pointer, publicKeyField: pointer, nameField: pointer.optional(),
+      /** Envelope a key create body is wrapped in (e.g. `/keypair`), null for the bare body. */
+      createRoot: pointer.optional(),
+      /** The create body field that carries the public key; default `public_key`. */
+      createPublicKeyField: z.string().regex(/^[a-z_]{1,32}$/).optional(),
+      /**
+       * When an accepted create answers only the new key's id, read the collection once
+       * more and adopt the exact key that now carries this material.
+       */
+      reReadOnCreate: z.boolean().optional(),
+      /**
+       * Statuses the account answers when a concurrent create already registered this
+       * exact key. The control plane re-reads and adopts the matching key; a re-read that
+       * finds nothing fails closed. DigitalOcean reports a duplicate fingerprint as 422.
+       */
+      conflictStatuses: statusList.optional(),
+    }).strict().optional(),
+    marker: markerKind, markerPath: pointer,
+    /**
+     * Longest value the provider accepts in a label/tag. The relay's own identity is
+     * truncated to this and to 63 characters (Hetzner's label-value ceiling), so a pack
+     * with a smaller limit never produces a body the provider rejects.
+     */
+    relayMarkerValueMax: z.number().int().min(1).max(1024).optional(),
+    labelListPath: pointer,
+    /** Where a label list lives inside a create body, when it differs from a read row. */
+    createLabelListPath: pointer.optional(),
+    /** The create body's own key/value field pointers, when they differ from a read row's. */
+    createLabelKeyField: pointer.optional(),
+    createLabelValueField: pointer.optional(),
+    /** The create body's tag list spelling, when it is one space-separated string. */
+    createTagsFormat: z.enum(['array', 'space-delimited']).optional(),
+    /**
+     * The create body field that carries the caller's cloud-init. A post-create step may
+     * copy it verbatim (`{userData}`) or as opaque data (`{userData:base64}`).
+     */
+    createCloudInit: pointer.optional(),
+    labelKeyField: pointer, labelValueField: pointer, createRule: z.enum(['network', 'backups', 'none']),
+    volumeSizeField: pointer,
+    networkField: pointer, networkFields: pointers, volumeServerField: pointer,
+    actionFields: z.record(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,31}$/), pointers),
+    /** Fields a create must carry exactly, e.g. billable options that must stay off for leases. */
+    createRequired: z.array(z.object({ field: pointer, equals: scalar }).strict()).min(1).optional(),
+    /**
+     * Typed provider create refusals. A definitive 4xx whose native error code at
+     * `codePath` is one of `values` is recorded as `as` instead of the generic
+     * `provider_create_rejected`. No provider literal is needed in relay code.
+     */
+    createErrors: z.array(z.object({
+      status: z.number().int().min(400).max(499),
+      codePath: pointer,
+      values: z.array(z.string().min(1)).min(1),
+      as: z.enum(['provider_capacity', 'provider_quota']),
+    }).strict()).min(1).optional(),
+    /** A create body may carry a device array; every device is validated and marked individually. */
+    createDevices: z.object({
+      pointer,
+      /** Direct child fields a device may carry; anything else is rejected. */
+      fields: pointers.min(1),
+      actionField: pointer,
+      sourceField: pointer,
+      /** Direct child pointer to the device's size in GB, bounded by MAX_VOLUME_GB. */
+      sizeField: pointer,
+      /** Direct child pointer to the device's own label list. */
+      labelField: pointer,
+      actions: z.array(z.string().min(1)).min(1),
+      /** Actions whose source must be a certified image; all others must be blank. */
+      certified: z.array(z.string().min(1)).min(1),
+    }).strict()
+      .refine((value) => value.certified.every((action) => value.actions.includes(action)), 'Certified actions must be allowed')
+      .refine((value) => value.labelField !== '' && !value.labelField.slice(1).includes('/'), 'Device labels are a direct field')
+      .refine((value) => !value.sizeField.slice(1).includes('/'), 'Device size is a direct field')
+      .optional(),
+    /**
+     * A region that already ships a default network: the control plane looks up the one
+     * network the placement region offers and puts its id in the create body.
+     */
+    defaultNetwork: z.object({
+      pathTemplate: z.string().min(1).refine((value) => {
+        if (!value.startsWith('/') || value.startsWith('//') || value.includes('//')) return false;
+        if (/[\\?#]/.test(value) || value.includes('..')) return false;
+        if (/%(?:2e|2f|3f|23)/i.test(value)) return false;
+        if (/[\s\x00-\x1f\x7f]/.test(value)) return false;
+        return !/[{}]/.test(value.replaceAll('{region}', ''));
+      }, 'Invalid network path'),
+      listPointer: responsePointer,
+      idField: pointer,
+      matchField: pointer,
+      matchEquals: z.union([z.string(), z.boolean(), z.number()]),
+      /** Query parameters for the network list; a value may carry `{region}`. */
+      query: z.record(z.string().max(256)).optional(),
+    }).strict().optional(),
+    /**
+     * An account that requires one project id in every zonal create: the control plane
+     * reads the account's own project list and puts the one project's id in the create
+     * body, exactly as `defaultNetwork` does for a network. An organization-scoped list
+     * declares its query in `query`; `{organization}` is filled from the relay's own
+     * `ACCOUNT_ORGANIZATION`, never from a pack value, so the pack stays org-agnostic.
+     */
+    defaultProject: z.object({
+      pathTemplate: z.string().min(1).refine((value) => {
+        if (!value.startsWith('/') || value.startsWith('//') || value.includes('//')) return false;
+        if (/[\\?#]/.test(value) || value.includes('..')) return false;
+        if (/%(?:2e|2f|3f|23)/i.test(value)) return false;
+        if (/[\s\x00-\x1f\x7f]/.test(value)) return false;
+        return !/[{}]/.test(value);
+      }, 'Invalid project path'),
+      listPointer: responsePointer,
+      idField: pointer,
+      matchField: pointer.optional(),
+      matchEquals: z.union([z.string(), z.boolean(), z.number()]).optional(),
+      /**
+       * Query parameters for the project list. `{organization}` is filled from the relay's
+       * own `ACCOUNT_ORGANIZATION` (an organization-scoped list), never from a pack value.
+       */
+      query: z.record(z.string().max(256)).optional(),
+    }).strict().optional(),
+  }).strict(),
+  /** Envelope and fields of a provider server receipt (create answer or exact read). */
+  receipt: z.object({
+    root: responsePointer, id: pointer, name: pointer, addresses: pointers, status: pointer,
+    /**
+     * Where the receipt carries each address string. The control plane projects these onto
+     * a lease, so a pack without them cannot report the server's addresses; `require`
+     * selects the entry that proves the address is the public one.
+     */
+    ips: z.array(z.object({
+      pointer,
+      version: z.enum(['v4', 'v6']),
+      require: z.object({ pointer, equals: scalar }).strict().optional(),
+    }).strict()).min(1).optional(),
+  }).strict(),
+  lease: z.object({
+    marker: markerKind,
+    /** Native marker query parameter. Null means the relay filters the full list itself. */
+    selector: z.string().min(1).nullable(),
+    selectorDelimiter: z.enum(['=', ':']),
+    serverCollection: responsePointer,
+    serverIdPattern: pattern, serverIdType: z.enum(['number', 'string']),
+    /** JSON pointer to the native row identifier used to deduplicate list pages. */
+    rowIdField: pointer,
+    /** Envelope a create body is wrapped in (e.g. `/server`), null for the bare body. */
+    createRoot: pointer.nullable(),
+    // Some marker search endpoints cannot discover certain plans.
+    planField: pointer,
+    excludedPlanPrefix: z.string().min(1).nullable(),
+    pagination,
+    /** Pack page budget; the walker clamps it to the global hard cap. */
+    maxPages: z.number().int().positive(),
+    /** Shape of the provider list envelope the relay returns to callers. */
+    responseStyle: z.enum(['nested', 'links', 'array']),
+    /** A list query parameter that scopes a marker walk to one region (e.g. `region`). */
+    regionQueryParam: z.string().min(1).max(64).optional(),
+    /**
+     * An asynchronous create: the POST acknowledges with an id (or an operation) and the
+     * server must be read back once it exists. Without it, a receipt that carries the id
+     * but not the name or markers is followed up all the same.
+     */
+    createFollowUp: z.object({
+      idFrom: z.enum(['response', 'request-name']).optional(),
+      responseIdPointer: pointer.optional(),
+      operationIdPointer: pointer.optional(),
+      operationPathTemplate: pathTemplate.optional(),
+      operationStatePointer: pointer.optional(),
+      pendingStates: z.array(z.string().min(1).max(64)).optional(),
+      /**
+       * Where the created server is read back when the collection route cannot address it
+       * (`{id}`, `{region}`, rendered once and encoded). Absent, the server collection is
+       * used.
+       */
+      exactPathTemplate: pathTemplate.optional(),
+      failedStates: z.array(z.string().min(1).max(64)).optional(),
+      maxPolls: z.number().int().min(1).max(60).optional(),
+      pollIntervalMs: z.number().int().min(0).max(60_000).optional(),
+    }).strict().optional(),
+    /**
+     * Steps run right after the created server is owned and before the lease reports
+     * success: a power-on, a boot-volume tag, a console metadata blob.
+     */
+    postCreate: z.array(z.object({
+      method: z.enum(['POST', 'PUT', 'PATCH']),
+      pathTemplate,
+      contentType: z.enum(['json', 'text/plain']).optional(),
+      /**
+       * The step body: a JSON template whose placeholders the lease fills, a raw string for
+       * a `text/plain` step, or `{ tagCreateVolume: ['tags'] }` for an update that takes the
+       * whole resource — the row the step loops over, sent back with only its tag list
+       * replaced by the lease's own marker list.
+       */
+      bodyTemplate: z.unknown().optional(),
+      forEachFromCreate: z.object({
+        pointer: responsePointer,
+        sourceKind: z.enum(['array', 'object-values']).optional(),
+        idPointer: pointer,
+        /**
+         * A key prefix whose entries in an `object-values` map are bookkeeping, not
+         * devices (a provider's read-only `slice_` segments); they are skipped exactly as
+         * the teardown capture skips them.
+         */
+        skipKeyPrefix: z.string().min(1).max(32).optional(),
+      }).strict().optional(),
+      expectStatus: statusList,
+    }).strict()
+      .refine((step) => uses(step.pathTemplate, 'id') || uses(step.pathTemplate, 'item'), 'Post-create paths address the server or one item')
+      .refine((step) => !uses(step.pathTemplate, 'item') || step.forEachFromCreate !== undefined, 'An item path needs a create collection'))
+      .max(20).optional(),
+  }).strict(),
+  /** Ordered, resumable deletion recipe proven by its absence check. */
+  teardown,
+  /** Present when the provider API is a fixed-endpoint form API, not REST/JSON. */
+  queryApi: queryApi.optional(),
+}).strict().superRefine((value, ctx) => {
+  const fail = (message: string, path?: (string | number)[]) =>
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message, ...(path ? { path } : {}) });
+  // One pack declares one ownership marker style; the create body and every read use it.
+  if (value.rules.marker !== value.lease.marker)
+    fail('Create and lease markers must agree', ['lease', 'marker']);
+  // A bare response body is the row array itself, so the pack must return it as one.
+  const bareCollection = value.runtime.resources.some(
+    (resource) => resource.collection === '' || resource.response === '',
+  );
+  if (bareCollection && value.lease.responseStyle !== 'array')
+    fail('A bare collection needs the array response style', ['lease', 'responseStyle']);
+  if (value.lease.responseStyle === 'array' && value.runtime.resources.every(
+    (resource) => resource.collection !== '' && resource.response !== '',
+  ))
+    fail('The array response style needs a bare collection', ['runtime', 'resources']);
+  // A name marker carries the lease identity in one string field, so there is no native
+  // marker field to search by, and no label to stamp on separately created resources.
+  if (value.lease.marker === 'name') {
+    if (value.lease.selector !== null) fail('A name marker has no native selector', ['lease', 'selector']);
+    if (value.runtime.volumes) fail('Name markers do not order volumes', ['runtime', 'volumes']);
+    if (value.teardown.ownership === undefined)
+      fail('A name marker needs a teardown ownership read', ['teardown', 'ownership']);
+    else if (value.teardown.ownership.kind !== 'name')
+      fail('Teardown ownership must use the name marker', ['teardown', 'ownership']);
+    // The relay names a lease server `mcbp-lease-<id>`; a prefix that would not match that
+    // name cannot fence the account, so the pack must prove it does.
+    const prefix = value.rules.ownershipNamePrefix;
+    if (prefix === undefined)
+      fail('A name marker needs an ownership name prefix', ['rules', 'ownershipNamePrefix']);
+    else if (!new RegExp(`^(?:${prefix})`).test('mcbp-lease-' + 'a'.repeat(31)))
+      fail('The ownership name prefix must match a lease server name', ['rules', 'ownershipNamePrefix']);
+  }
+  // A whole-resource update sends back the row a `forEachFromCreate` collection answered,
+  // so the step must loop over that collection.
+  for (const step of value.lease.postCreate ?? []) {
+    const body = step.bodyTemplate;
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) continue;
+    const keys = Object.keys(body);
+    if (keys.length !== 1 || keys[0] !== 'tagCreateVolume') continue;
+    if (step.forEachFromCreate === undefined)
+      fail('A whole-resource step needs a create collection', ['lease', 'postCreate']);
+    const owned = (body as { tagCreateVolume: unknown }).tagCreateVolume;
+    if (!Array.isArray(owned) || owned.length === 0 || owned.some((key) => key !== 'tags'))
+      fail('A whole-resource step owns only its tag list', ['lease', 'postCreate']);
+  }
+  if (!value.queryApi) return;  if (value.endpoint.bodyEncoding !== 'form')
+    fail('A query API needs form bodies', ['queryApi']);
+  // The action parameter, every common parameter and every addressed id travel in the same
+  // form, so one native parameter may not carry two meanings. `actionParam` and the `common`
+  // keys must be distinct, and no id may collide with either (case-insensitively: a pack must
+  // not smuggle `common: { ImageId }` beside `ids.imageRead: 'imageid'`). Distinct ids may
+  // repeat each other, because a read and a delete legitimately address the same parameter.
+  const control = [
+    value.queryApi.actionParam,
+    ...Object.keys(value.queryApi.common ?? {}),
+  ].map((name) => name.toLowerCase());
+  const controlDuplicate = control.find((name, index) => control.indexOf(name) !== index);
+  if (controlDuplicate !== undefined)
+    fail(`Query API action and common parameters collide on ${controlDuplicate}`, ['queryApi']);
+  const idNames = [...new Set(Object.values(value.queryApi.ids))]
+    .filter((id): id is string => Boolean(id))
+    .map((name) => name.toLowerCase());
+  const idCollision = idNames.find((name) => control.includes(name));
+  if (idCollision !== undefined)
+    fail(`Query API id collides with an action or common parameter on ${idCollision}`, ['queryApi']);
+  // Every recipe step names its native action explicitly: the interpreter must never
+  // guess which action a deletion step sends.
+  value.teardown.steps.forEach((step, index) => {
+    if (step.action === undefined)
+      fail('Query API steps declare their action', ['teardown', 'steps', index, 'action']);
+  });
+});
+
+/* ==========================================================================
+ * Billable-dependency closure.
+ *
+ * A lease can only report a server "absent" honestly when every billable object the
+ * provider created alongside it is gone too. The teardown recipe is the only place the
+ * relay deletes or proves ownership, so a dependency kind that is billable must be
+ * reached there: by a native `cascade` entry, by a delete step whose path addresses that
+ * kind's collection, or by an explicit `retained` disposition with a reason.
+ *
+ * This is an analysis, not a parse-time rejection: `hetzner` and `digitalocean` are live
+ * packs that predate the rule (audit E10 C4), and throwing in the schema would take them
+ * offline for every customer relay. `scripts/check-relay-pack-closure.mjs` runs this over
+ * every checked-in pack and fails CI for a gap that is not listed, with an owner and an
+ * expiry, in testing/ci/relay-pack-closure.json.
+ * ========================================================================== */
+
+/** Kinds that cost money while they exist. Normalised: lower case, no separators, singular. */
+export const BILLABLE_DEPENDENCY_KINDS = new Set([
+  'volume',
+  'snapshot',
+  'image',
+  'backup',
+  'loadbalancer',
+  'floatingip',
+  'reservedip',
+  'reservedipv6',
+  'primaryip',
+  'trash',
+  'trashobject',
+]);
+
+export function normaliseDependencyKind(kind: string): string {
+  const compact = kind.toLowerCase().replace(/[^a-z0-9]/g, '');
+  return compact.endsWith('s') ? compact.slice(0, -1) : compact;
+}
+
+type ClosureRuntime = Pick<PolicyPack['runtime'], 'dependencies' | 'resources'>;
+type ClosureTeardown = Pick<PolicyPack['teardown'], 'cascade' | 'retained' | 'steps'>;
+
+/**
+ * Billable dependency kinds the teardown does not reach. `path` and `reason` say why, so a
+ * caller can report the gap instead of guessing.
+ */
+export function billableClosureGaps(
+  runtime: ClosureRuntime,
+  teardown: ClosureTeardown,
+): Array<{ kind: string; path: string; reason: string }> {
+  const routesByKind = new Map(
+    runtime.resources.map((resource) => [normaliseDependencyKind(resource.kind), resource.route]),
+  );
+  const cascadeKinds = new Set(
+    (teardown.cascade ?? []).map((entry) => normaliseDependencyKind(entry.kind)),
+  );
+  const retainedKinds = new Set(
+    (teardown.retained ?? []).map((entry) => normaliseDependencyKind(entry.kind)),
+  );
+  const stepPaths = teardown.steps.map((step) => step.pathTemplate);
+  const gaps: Array<{ kind: string; path: string; reason: string }> = [];
+  const seen = new Set<string>();
+  for (const dependency of runtime.dependencies) {
+    const kind = normaliseDependencyKind(dependency.kind);
+    if (!BILLABLE_DEPENDENCY_KINDS.has(kind) || seen.has(kind)) continue;
+    seen.add(kind);
+    if (cascadeKinds.has(kind) || retainedKinds.has(kind)) continue;
+    const route = routesByKind.get(kind);
+    if (route && stepPaths.some((path) => path === route || path.startsWith(`${route}/`))) continue;
+    gaps.push({
+      kind,
+      path: `runtime.dependencies[${dependency.kind}]`,
+      reason: route
+        ? `no cascade entry and no teardown step under ${route}`
+        : 'no cascade entry, no teardown step and no runtime resource route',
+    });
+  }
+  return gaps;
+}
+export type PolicyPack = z.infer<typeof policyPackSchema>;

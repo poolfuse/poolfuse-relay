@@ -1,0 +1,249 @@
+{
+  "version": 1,
+  "packs": [
+    {
+      "id": "americancloud",
+      "version": "1.1.0",
+      "sha256": "5674543f668ff091e0e994f2fd8db5ba00268ec16be0ab7567a3c1ef5dec035e",
+      "origins": [
+        "https://api.americancloud.com"
+      ]
+    },
+    {
+      "id": "aws",
+      "version": "1.1.0",
+      "sha256": "9e8b06c824a8f5aa6d98062d4018a429696689f587e6cc805f5abe5b2655e0d9",
+      "origins": [
+        "https://ec2.us-east-1.amazonaws.com"
+      ]
+    },
+    {
+      "id": "brightbox",
+      "version": "1.1.0",
+      "sha256": "80d25c502962a59d91a3eb07106c23c366713daed53a51acf9a54e833494c848",
+      "origins": [
+        "https://api.gb1.brightbox.com"
+      ]
+    },
+    {
+      "id": "civo",
+      "version": "1.1.0",
+      "sha256": "7736b39198df1d9a29f88f5b4cf435ee6880114fb96f8a7db522397082d127d3",
+      "origins": [
+        "https://api.civo.com"
+      ]
+    },
+    {
+      "id": "cleura",
+      "version": "1.1.0",
+      "sha256": "c70ad5d2b128bec1fdcca1554d327577b960fe04e3463c33bfaf783303784e42",
+      "origins": [
+        "https://fra1.citycloud.com:5000"
+      ]
+    },
+    {
+      "id": "cloudscale",
+      "version": "1.1.0",
+      "sha256": "52ad7a04662dafc27ed3991ec72be78efc13d0fbceabe189f1e5f735a33abf15",
+      "origins": [
+        "https://api.cloudscale.ch"
+      ]
+    },
+    {
+      "id": "datapasa",
+      "version": "1.1.0",
+      "sha256": "ee4a165ae45c6a1ef068c99e983b7431d1ef613eed78f30307bd1f126b9f78ce",
+      "origins": [
+        "https://cloud.datapasa.com"
+      ]
+    },
+    {
+      "id": "digitalocean",
+      "version": "1.1.0",
+      "sha256": "22da458f7e4d1c2a8b53f7df6cf8bd765af7af80c4eba24863bfb7a2b38c01dd",
+      "origins": [
+        "https://api.digitalocean.com"
+      ]
+    },
+    {
+      "id": "evroc",
+      "version": "1.1.0",
+      "sha256": "932fa7d60bedbe9da7ef711b73e8d15b112c57f778aedf852e1afd13b7feceba",
+      "origins": [
+        "https://api.evroc.com",
+        "https://authn.iam.evroc.com"
+      ]
+    },
+    {
+      "id": "exoscale",
+      "version": "1.1.0",
+      "sha256": "bf52b576d4210afc4a3be68a6e15ca5cc098e16d3b1f7bc015d9baf5b3b64b5a",
+      "origins": ["https://api-ch-gva-2.exoscale.com"]
+    },
+    {
+      "id": "flowswiss",
+      "version": "1.1.0",
+      "sha256": "39d993e19479bcaba050b33cdf9c2b963d38495211b321044bd862fe0ee0868f",
+      "origins": [
+        "https://api.flow.swiss"
+      ]
+    },
+    {
+      "id": "gandi",
+      "version": "1.1.0",
+      "sha256": "f1dcd09eb3beca8e1413c80bdbcc80b580b79af806a7ce49f61f722485cc45a4",
+      "origins": [
+        "https://keystone.sd6.api.gandi.net:5000"
+      ]
+    },
+    {
+      "id": "gcp",
+      "version": "1.1.0",
+      "sha256": "b228675e95ca465490a2c3f8a5f0d9b68215c08963784f8535ae137485d34f65",
+      "origins": ["https://compute.googleapis.com", "https://oauth2.googleapis.com"]
+    },
+    {
+      "id": "gigenet",
+      "version": "1.1.0",
+      "sha256": "645712fabc2b3bd9ddd147422aae8c2270bcad0018272dc557a1056c589c9657",
+      "origins": [
+        "https://api.thegcloud.com"
+      ]
+    },
+    {
+      "id": "hetzner",
+      "version": "1.1.0",
+      "sha256": "b23d948f76d5e53da0a998f70075b815cf7e52bdd52e8e972d6686a0dea09d99",
+      "origins": [
+        "https://api.hetzner.cloud"
+      ]
+    },
+    {
+      "id": "hyperbolic",
+      "version": "1.1.0",
+      "sha256": "355433d4d7e1185077b331705d783305228eb1a9d60d166ccf5581e2e2e16075",
+      "origins": [
+        "https://api.hyperbolic.ai"
+      ]
+    },
+    {
+      "id": "katapult",
+      "version": "1.1.0",
+      "sha256": "81605f7c0e65dd24bf0f1f5bda59198a82e2d768872b55df1b514ac8d3176a79",
+      "origins": [
+        "https://api.katapult.io"
+      ]
+    },
+    {
+      "id": "leafcloud",
+      "version": "1.1.0",
+      "sha256": "e5731ab654ec78f5d0ad54a1bcb828dedba2dcdccc460631bb089e1cbcbbaee9",
+      "origins": [
+        "https://create.leaf.cloud:5000"
+      ]
+    },
+    {
+      "id": "lightning",
+      "version": "1.1.0",
+      "sha256": "20d3143224ebe5189623c485802e3dc8e7ddc6d194b654d2e32f91039a3556bb",
+      "origins": [
+        "https://platform.lightning.ai"
+      ]
+    },
+    {
+      "id": "lightsail",
+      "version": "1.1.0",
+      "sha256": "00451feceff232f00bd891035d355416d7237af1adabe3e75b6fb1bba6958a6e",
+      "origins": [
+        "https://lightsail.us-east-1.amazonaws.com"
+      ]
+    },
+    {
+      "id": "linode",
+      "version": "1.1.0",
+      "sha256": "cbf8c58170d853dd757ed1874547ab6930a252b36550b9cd9ef2f23ddfd65926",
+      "origins": [
+        "https://api.linode.com"
+      ]
+    },
+    {
+      "id": "massed",
+      "version": "1.1.0",
+      "sha256": "dc5643400449a21a8354f0b1f55251ea45eb21170581e7bf696e3b35339a43fb",
+      "origins": [
+        "https://vm.massedcompute.com"
+      ]
+    },
+    {
+      "id": "nine",
+      "version": "1.1.0",
+      "sha256": "b2afce8aa91947330e90bc1f4f2a1b9ac2f815e04f18206b3ebcd0de2540737b",
+      "origins": [
+        "https://nineapis.ch",
+        "https://auth.nine.ch"
+      ]
+    },
+    {
+      "id": "primeintellect",
+      "version": "1.1.0",
+      "sha256": "62284d50c3a183b1f4c6904b8375e79dd5b5c0e87aad1073bb5cfcd199161e56",
+      "origins": [
+        "https://api.primeintellect.ai"
+      ]
+    },
+    {
+      "id": "scaleway",
+      "version": "1.1.0",
+      "sha256": "5de4e323782dc43c7587a00550025cd86f939e35b6b86cabb988e77cf9d2a0b6",
+      "origins": [
+        "https://api.scaleway.com"
+      ]
+    },
+    {
+      "id": "tencent",
+      "version": "1.1.0",
+      "sha256": "75726b3f30991354cbaad8b01017ee639ccd7e060eb79ee0883b4afb9cb054ef",
+      "origins": [
+        "https://cvm.intl.tencentcloudapi.com"
+      ]
+    },
+    {
+      "id": "thunder",
+      "version": "1.1.0",
+      "sha256": "14139631acf8b8bb8a17c6b3533f72d0ee5fb9f88a3fc58d0a494099a03273a1",
+      "origins": [
+        "https://api.thundercompute.com:8443"
+      ]
+    },
+    {
+      "id": "upcloud",
+      "version": "1.1.0",
+      "sha256": "5be5433c21dc80ed8e7c65a0663e06f24377c9fc9e2db5d73c6e3af8e58e908a",
+      "origins": [
+        "https://api.upcloud.com"
+      ]
+    },
+    {
+      "id": "verda",
+      "version": "1.1.0",
+      "sha256": "d0b0016c4f96efaf2bf8fadd4940b165bc909b07b85dc4d8954b08bc44916987",
+      "origins": [
+        "https://api.verda.com"
+      ]
+    },
+    {
+      "id": "vultr",
+      "version": "1.1.0",
+      "sha256": "45814dc025df220fe09f8f40ce1a6515674dbff3c8894cb60702b31a95252c76",
+      "origins": [
+        "https://api.vultr.com"
+      ]
+    },
+    {
+      "id": "ibm",
+      "version": "1.1.0",
+      "sha256": "e2d56b2bed6d1b093eadc823a5d11303f8b2fb99b53e26f35f9a52bd2c9f3aeb",
+      "origins": ["https://us-south.iaas.cloud.ibm.com", "https://iam.cloud.ibm.com"]
+    }
+  ]
+}

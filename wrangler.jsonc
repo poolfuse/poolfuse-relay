@@ -1,0 +1,42 @@
+{
+  "name": "poolfuse-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-03-13",
+  "workers_dev": true,
+  "preview_urls": false,
+  // A pack names the credential slots it needs: set CLOUD_API_TOKEN for a single token,
+  // or CLOUD_API_SECRETS (a JSON object) for named secrets such as a signing key.
+  "secrets": { "required": ["POOLFUSE_PUBLIC_KEY", "RELAY_PACK"] },
+  "vars": {
+    // Delete these comments and set every value the PoolFuse setup screen generates.
+    "PROVIDER": "",
+    "CLOUD_API_ORIGIN": "",
+    "ALLOWED_PLANS": "",
+    "ALLOWED_REGIONS": "",
+    "MAX_PERSISTENT": "0",
+    "MAX_LEASED": "10",
+    "CREATES_PER_HOUR": "30",
+    "MAX_VOLUMES": "5",
+    "MAX_VOLUME_GB": "500",
+    "LEASE_MIN_TTL_SECONDS": "300",
+    "LEASE_MAX_TTL_SECONDS": "604800",
+    // Lease-only is the default. Set false (and MAX_PERSISTENT) to manage persistent servers.
+    "LEASE_ONLY": "true",
+    // The daily Durable Object SQLite row-write ceiling for the 80% admission breaker.
+    // 100000 is the Workers Free limit; raise it on Workers Paid, or set "unlimited" to
+    // disable the breaker. The last 20% of the day is reserved for deletion and the reaper.
+    "RELAY_DAILY_SQL_WRITE_LIMIT": "100000",
+    // Set true only if you want signed console sessions; they expose a root password.
+    "ALLOW_CONSOLE": "false",
+    // Keep your emergency token out of this file: `wrangler secret put POOLFUSE_RELAY_EMERGENCY_TOKEN`.
+    // Without it the local `poolfuse relay reap-all --local` endpoint answers 503.
+    // The legacy OPERATOR_EMERGENCY_TOKEN and MONOVPS_RELAY_EMERGENCY_TOKEN names are still read.
+    "REQUIRED_LABEL": "managed-by=monovps",
+    "SENTINEL_ID": "",
+    "POOLFUSE_CONNECTION_ID": "",
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "RELAY_STATE", "class_name": "RelayState" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RelayState"] }],
+}
