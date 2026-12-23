@@ -476,10 +476,19 @@ const apiKeyExchangeAuth = z.object({
  * An OpenStack Keystone v3 token exchange. The relay signs in once, keeps the token in
  * memory until it expires, and (when the pack says so) addresses the API at the service
  * catalog's endpoint instead of the identity origin.
+ *
+ * Two grants are understood, and a secret carries exactly one:
+ * - `{username, password, project?, projectId?, userDomain?, projectDomain?}` (the RC flow);
+ * - `{applicationCredentialId, applicationCredentialSecret, projectId?}` (Keystone v3
+ *   application credentials, which OpenStack documents as the recommended machine grant).
  */
 const keystoneAuth = z.object({
   kind: z.literal('keystone-v3'),
-  /** Secret slot holding `{username, password, project, userDomain?, projectDomain?}`. */
+  /**
+   * Secret slot holding one grant:
+   * `{username, password, project, userDomain?, projectDomain?}` or
+   * `{applicationCredentialId, applicationCredentialSecret, projectId?}`.
+   */
   secret: secretName,
   tokenPath: z.string().min(1).refine((value) =>
     value.startsWith('/') &&
@@ -488,6 +497,16 @@ const keystoneAuth = z.object({
     !value.split('/').includes('..') &&
     !/%(?:2e|2f|5c|40|3f|23)/i.test(value),
   'Invalid token path'),
+  /**
+   * The identity host the token is exchanged at, when it is not the pack origin (an
+   * OpenStack catalog puts Nova, Neutron and Glance on their own hosts while Keystone stays
+   * on the identity one). A deployment pins it through `TOKEN_ORIGIN`; the control plane
+   * derives that pin from this value. Omitted means the pack origin.
+   */
+  tokenOrigin: z.string().url().refine((value) => {
+    const url = new URL(value);
+    return url.protocol === 'https:' && url.origin === value && !url.username && !url.password;
+  }, 'Invalid token origin').optional(),
   /** Where the issued token is read: the response header or a JSON pointer. */
   subjectTokenHeader: authHeaderName,
   /** The header every service request sends the token in. */
@@ -510,6 +529,25 @@ const keystoneAuth = z.object({
     const url = new URL(value);
     return url.protocol === 'https:' && url.origin === value && !url.username && !url.password;
   })).max(8).optional(),
+  /**
+   * A catalog that names a DIFFERENT endpoint per service (Nova on `:8774`, Neutron on
+   * `:9696`, ...). `serviceType` then names the API a **create** addresses and each map
+   * entry names the catalog service type whose endpoint a route under `prefix` addresses.
+   * The relay picks the entry by the resolved route and joins the route onto that
+   * endpoint, so a teardown step that reads another service reaches that service's own
+   * host. Omitted (the default) keeps the single-endpoint behaviour: every route is joined
+   * onto the `serviceType` endpoint.
+   */
+  serviceEndpoints: z.array(z.object({
+    /** The catalog service type (`network`, `image`, `volumev3`, ...). */
+    type: z.string().min(1).max(64).regex(/^[a-z][a-z0-9_-]{0,63}$/),
+    /** Native route prefixes that address this service, longest match first. */
+    prefix: z.string().min(1).max(64).refine(
+      (value) => value.startsWith('/') && !value.startsWith('//') && !/[\\@?#\s]/.test(value) &&
+        !value.split('/').includes('..'),
+      'Invalid service prefix',
+    ),
+  })).min(2).max(8).optional(),
 }).strict();
 
 const endpointAuth = z.discriminatedUnion('kind', [
@@ -630,6 +668,18 @@ export const policyPackSchema = z.object({
   licence: z.string().min(1),
   policy: z.object({
     read: z.array(pattern).min(1),
+    /**
+     * Query parameters a `read` route may carry. A GET with a query is otherwise refused
+     * (`path_denied`), so a route whose read is a **filtered** list (a placement lookup
+     * like `GET /networks?router:external=true`) declares the exact pairs it admits here:
+     * the name and value are compared literally, and any other query — an extra name, a
+     * second value, a different value — is refused.
+     */
+    pinnedQueries: z.array(z.object({
+      /** The exact route the query belongs to (one of `read`). */
+      path: pattern,
+      query: z.record(z.string().max(256)).refine((value) => Object.keys(value).length > 0, 'A pinned query names at least one parameter'),
+    }).strict()).max(8).optional(),
     /** Empty when the pack does not advertise native volume management. */
     volumeCreate: pointers,
     serverAction: z.array(serverAction).min(1),
@@ -694,7 +744,7 @@ export const policyPackSchema = z.object({
      * The released relays this pack is proven on. A pack that uses a later capability
      * names it here; the control plane compares it with the docs' release floors.
      */
-    minimumLeaseVersion: z.enum(['1.0.0', '1.1.0', '1.2.0', '1.3.0', '1.4.0', '1.5.0', '1.6.0', '2.0.0', '2.1.0', '2.2.0', '2.3.0']),
+    minimumLeaseVersion: z.enum(['1.0.0', '1.1.0', '1.2.0', '1.3.0', '1.4.0', '1.5.0', '1.6.0', '2.0.0', '2.1.0', '2.2.0', '2.3.0', '2.4.0']),
     /** Legacy single-credential form; accepted so an installed pack hash is unchanged. */
     authHeader: authHeaderName.optional(), authPrefix: authPrefix.optional(),
     authStyle: z.enum(['bearer', 'basic']).optional(),
@@ -828,7 +878,13 @@ export const policyPackSchema = z.object({
     sentinelRequired: z.boolean(),
     accountAlias: z.string().startsWith('/').nullable(), accountPath: z.string().startsWith('/').nullable(),
     metricsPath: z.string().startsWith('/').nullable(),
-    dependencyPattern: pattern,
+    /**
+     * The native routes of the dependency kinds a lease's teardown reads on `servers`
+     * (ports, snapshots, …). Optional: a pack that owns no dependency (`dependencies: []`)
+     * declares none, and the relay then serves no dependency route at all. Declaring a
+     * pattern with no dependency kind would only describe routes the relay cannot dispatch.
+     */
+    dependencyPattern: pattern.optional(),
     /** Native list/read shape of each resource kind the relay exposes. */
     resources: z.array(z.object({
       kind: z.string().min(1),

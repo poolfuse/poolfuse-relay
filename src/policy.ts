@@ -748,6 +748,25 @@ export function leaseOnlyEgressAllowed(
   return false;
 }
 
+/**
+ * Whether a GET's query is exactly one the pack pins for this route. A pinned query is
+ * compared literally, once per name: the route, every declared name and no other name.
+ */
+export function pinnedQuery(pack: PolicyPack, path: string, search: string): boolean {
+  const pinned = pack.policy.pinnedQueries;
+  if (pinned === undefined || pinned.length === 0) return false;
+  const params = new URLSearchParams(search);
+  const entries = [...params.entries()];
+  return pinned.some((entry) => {
+    if (!new RegExp(`^(?:${entry.path})$`).test(path)) return false;
+    const declared = Object.entries(entry.query);
+    return (
+      entries.length === declared.length &&
+      declared.every(([name, value]) => params.getAll(name).length === 1 && params.get(name) === value)
+    );
+  });
+}
+
 export function rule(pack: PolicyPack, method: string, path: string) {
   const firewall = firewallRule(pack, method, path);
   if (firewall) return firewall;

@@ -278,7 +278,7 @@ test('signs lease routes, reserves and schedules before POST, and runs a repeate
   const worker = await fixture(t);
   const input = createBody();
   const info = await worker.info();
-  assert.equal(info.data.version, '2.3.0');
+  assert.equal(info.data.version, '2.4.0');
   // The lease bound is a capability header, not a field of the signed body.
   assert.equal(info.headers.get('x-monovps-lease-max-ttl-seconds'), '604800');
   assert.equal(info.data.leaseMaxTtlSeconds, undefined);
@@ -552,7 +552,7 @@ test('retrying a revoked token stays deleting and overdue even after the 15 minu
     assert.ok(row.nextAttemptAt <= Date.now() + seconds * 1000);
   }
   const status = await health(worker);
-  assert.equal(status.protocol, '2.3.0');
+  assert.equal(status.protocol, '2.4.0');
   assert.equal(status.active, 0);
   assert.equal(status.deleting, 1);
   assert.equal(status.overdue, 1);

@@ -340,7 +340,7 @@ test('startup sweep deletes a lease whose deadline passed while the relay was do
     assert.ok(row.absenceConfirmedAt > 0);
     const health = await send(relay, key, keyId, 'GET', '/v1/monovps/leases/health');
     assert.equal(health.status, 200);
-    assert.equal(health.data.protocol, '2.3.0');
+    assert.equal(health.data.protocol, '2.4.0');
     assert.equal(health.data.leaseMaxTtlSeconds, 604800);
     assert.equal(health.data.clock.source, process.platform === 'linux' ? 'boottime' : 'hrtime');
     assert.ok(Math.abs(health.data.clock.driftMs) < 120_000);

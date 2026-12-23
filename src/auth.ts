@@ -180,31 +180,130 @@ export function originPolicy(env: {
   };
 }
 
-/** Loopback, private and link-local literals are never a provider endpoint. */
+/**
+ * Whether four IPv4 octets name space a provider endpoint may never be.
+ *
+ * 0/8 (this host), 10/8, 100.64/10 (CGN, **100.64–100.127 only**), 127/8, 169.254/16,
+ * 172.16/12, 192.0.0/24, 192.168/16, 198.18/15 and 224/4-or-above.
+ */
+function privateV4(a: number, b: number, c: number): boolean {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && c === 0) ||
+    (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    a >= 224
+  );
+}
+
+/** Four octets from dotted-decimal, or null. Rejects a leading zero (`010` is not `10`). */
+function parseV4(value: string): number[] | null {
+  const parts = value.split('.');
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return null;
+    const octet = Number(part);
+    if (octet > 255) return null;
+    octets.push(octet);
+  }
+  return octets;
+}
+
+/**
+ * The 16 bytes of an IPv6 literal, or null. Handles the `::` expansion, an embedded
+ * dotted-quad tail (which the WHATWG URL parser has usually already rewritten to two hex
+ * groups) and a bare `::ffff:` style run. A zone id (`%eth0`) is refused outright: a
+ * provider endpoint never carries one.
+ */
+function parseV6(value: string): number[] | null {
+  if (value.includes('%')) return null;
+  // A trailing dotted quad is two groups, exactly as the URL parser rewrites it.
+  let text = value;
+  const tail = text.lastIndexOf(':') + 1;
+  const last = text.slice(tail);
+  if (last.includes('.')) {
+    const v4 = parseV4(last);
+    if (v4 === null) return null;
+    text = text.slice(0, tail) + ((v4[0]! << 8) | v4[1]!).toString(16) + ':' + ((v4[2]! << 8) | v4[3]!).toString(16);
+  }
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const split = (part: string): number[] | null => {
+    if (part === '') return [];
+    const groups: number[] = [];
+    for (const group of part.split(':')) {
+      if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+      groups.push(parseInt(group, 16));
+    }
+    return groups;
+  };
+  const head = split(halves[0] ?? '');
+  if (head === null) return null;
+  let groups: number[];
+  if (halves.length === 2) {
+    const rest = split(halves[1] ?? '');
+    if (rest === null) return null;
+    if (head.length + rest.length > 7) return null;
+    groups = [...head, ...new Array(8 - head.length - rest.length).fill(0), ...rest];
+  } else {
+    groups = head;
+  }
+  if (groups.length !== 8) return null;
+  const bytes: number[] = [];
+  for (const group of groups) bytes.push(group >> 8, group & 0xff);
+  return bytes;
+}
+
+/** The four IPv4 octets an IPv6 address embeds as one, when it embeds them. */
+function embeddedV4(bytes: number[]): number[] | null {
+  const v4Mapped = bytes.slice(0, 10).every((byte) => byte === 0) &&
+    bytes[10] === 0xff && bytes[11] === 0xff;
+  // `::ffff:a.b.c.d` and the older `::a.b.c.d` (v4-compatible) both name the last 4 bytes.
+  const v4Compatible = bytes.slice(0, 12).every((byte) => byte === 0);
+  // `64:ff9b::/96` is the well-known NAT64 prefix; its tail is the IPv4 address.
+  const nat64 = bytes.slice(0, 2).join(',') === '0,100' && bytes[2] === 0xff && bytes[3] === 0x9b &&
+    bytes.slice(4, 12).every((byte) => byte === 0);
+  return v4Mapped || v4Compatible || nat64 ? bytes.slice(12) : null;
+}
+
+/** A 16-byte address in the ranges no provider endpoint may occupy. */
+function privateV6(bytes: number[]): boolean {
+  const embedded = embeddedV4(bytes);
+  if (embedded !== null) return privateV4(embedded[0]!, embedded[1]!, embedded[2]!);
+  // Unspecified and loopback.
+  if (bytes.every((byte) => byte === 0)) return true;
+  if (bytes.slice(0, 15).every((byte) => byte === 0) && bytes[15] === 1) return true;
+  // fc00::/7 (unique local), fe80::/10 (link-local), fec0::/10 (deprecated site-local).
+  if ((bytes[0]! & 0xfe) === 0xfc) return true;
+  if (bytes[0] === 0xfe && (bytes[1]! & 0xc0) === 0x80) return true;
+  if (bytes[0] === 0xfe && (bytes[1]! & 0xc0) === 0xc0) return true;
+  // ff00::/8 (multicast).
+  if (bytes[0] === 0xff) return true;
+  return false;
+}
+
+/**
+ * Loopback, private and link-local literals are never a provider endpoint.
+ *
+ * The check runs on **bytes**, not text: the WHATWG URL parser rewrites
+ * `[::ffff:169.254.169.254]` to `[::ffff:a9fe:a9fe]`, so a textual `::ffff:` branch that
+ * only understood a dotted tail let a v4-mapped metadata address through. Every IPv6 form
+ * that embeds an IPv4 address is unwrapped and tested against the IPv4 ranges.
+ */
 export function isPrivateHost(hostname: string): boolean {
   const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
-    const [a = 0, b = 0] = host.split('.').map(Number);
-    return (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 100 && b >= 64 && b <= 127) ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 198 && (b === 18 || b === 19)) ||
-      a >= 224
-    );
-  }
+  const v4 = parseV4(host);
+  if (v4 !== null) return privateV4(v4[0]!, v4[1]!, v4[2]!);
   if (host.includes(':')) {
-    if (host === '::' || host === '::1') return true;
-    if (host.startsWith('::ffff:')) return isPrivateHost(host.slice(7));
-    return (
-      /^f[cd][0-9a-f]{2}:/.test(host) ||
-      /^fe[89ab][0-9a-f]:/.test(host) ||
-      host.startsWith('ff')
-    );
+    const v6 = parseV6(host);
+    // An IPv6 literal that does not parse is not a host this check can clear.
+    return v6 === null ? true : privateV6(v6);
   }
   return false;
 }
@@ -332,6 +431,32 @@ async function apiKeyTokenKey(
   return [auth.kind, pack, auth.tokenUrl, digest].join('|');
 }
 
+/**
+ * The token-cache key for one Keystone secret. It is `[kind, pack, tokenPath, digest,
+ * serviceType, interface, region, services]` where `digest` is the SHA-256 of the secret
+ * **value** (hex). Two grants in the same slot rotate the digest; two packs, token hosts or
+ * catalog shapes never share an entry.
+ */
+async function keystoneTokenKey(
+  auth: Extract<AuthConfig, { kind: 'keystone-v3' }>,
+  deps: AuthDependencies,
+  pack: string,
+): Promise<string> {
+  const value = await deps.secrets.get(auth.secret);
+  const digest = hex(await crypto.subtle.digest('SHA-256', encoder.encode(value)));
+  const services = (auth.serviceEndpoints ?? []).map((entry) => `${entry.type}:${entry.prefix}`).join(',');
+  return [
+    auth.kind,
+    pack,
+    auth.tokenPath,
+    digest,
+    auth.serviceType,
+    auth.interface,
+    auth.region ?? '',
+    services,
+  ].join('|');
+}
+
 /** Drop a cached token so the next attempt exchanges a fresh one. */
 export async function invalidateToken(auth: AuthConfig, deps: AuthDependencies): Promise<void> {
   const key = await tokenKey(auth, deps);
@@ -351,7 +476,11 @@ function tokenKey(auth: AuthConfig, deps: AuthDependencies): string | Promise<st
     // value itself), bound to the family, the pack and the token host.
     return apiKeyTokenKey(auth, deps, pack);
   if (auth.kind === 'keystone-v3')
-    return [auth.kind, pack, auth.tokenPath, auth.secret, auth.serviceType, auth.interface, auth.region ?? ''].join('|');
+    // The cache key digests the **secret's value**, never the slot name: a rotated credential
+    // in the same slot, or a second SecretStore sharing one cache, must not be served the
+    // previous credential's token. The digest is bound to the family, pack, token host and
+    // catalog shape, and the value itself never appears in the key.
+    return keystoneTokenKey(auth, deps, pack);
   return null;
 }
 
@@ -778,9 +907,136 @@ async function apiKeyHeaders(
 }
 
 /**
- * OpenStack Keystone v3: sign in once, keep the token until it expires, and read the
- * service catalog so the API calls address the compute endpoint the token grants rather
- * than a hard-coded host.
+ * The Keystone v3 grant a secret slot carries. OpenStack documents two machine-usable
+ * grants, and the relay understands exactly those:
+ *
+ * - a **password** grant (`methods: ['password']`), scoped to a project by id or name;
+ * - an **application credential** (`methods: ['application_credential']`), the grant
+ *   OpenStack recommends for automation: an id plus a secret, scoped to the credential's
+ *   own project.
+ *
+ * A secret that names neither fails closed before any request leaves the relay.
+ */
+type KeystoneGrant =
+  | {
+      method: 'password';
+      user: { name: string; password: string; domain: { name: string } };
+      project: Record<string, unknown> | null;
+    }
+  | { method: 'application_credential'; id: string; secret: string };
+
+function keystoneGrant(credential: {
+  username?: unknown;
+  password?: unknown;
+  project?: unknown;
+  projectId?: unknown;
+  userDomain?: unknown;
+  projectDomain?: unknown;
+  applicationCredentialId?: unknown;
+  applicationCredentialSecret?: unknown;
+}): KeystoneGrant {
+  const domain = (value: unknown) =>
+    typeof value === 'string' && value !== '' ? value : 'Default';
+  const applicationId = credential.applicationCredentialId;
+  const applicationSecret = credential.applicationCredentialSecret;
+  // The two grants are exclusive: a secret that carries both is ambiguous and refused.
+  const carriesPassword = credential.username !== undefined || credential.password !== undefined;
+  if (applicationId !== undefined || applicationSecret !== undefined) {
+    if (
+      carriesPassword ||
+      typeof applicationId !== 'string' ||
+      !/^[a-zA-Z0-9_-]{16,128}$/.test(applicationId) ||
+      typeof applicationSecret !== 'string' ||
+      applicationSecret.length < 8 ||
+      applicationSecret.length > 1024 ||
+      /[\r\n\x00]/.test(applicationSecret)
+    )
+      throw new ProviderAuthError('provider_credentials');
+    return { method: 'application_credential', id: applicationId, secret: applicationSecret };
+  }
+  const name = credential.username;
+  const password = credential.password;
+  if (
+    typeof name !== 'string' ||
+    name === '' ||
+    name.length > 256 ||
+    /[\r\n\x00]/.test(name) ||
+    typeof password !== 'string' ||
+    password.length < 8 ||
+    password.length > 1024 ||
+    /[\r\n\x00]/.test(password)
+  )
+    throw new ProviderAuthError('provider_credentials');
+  const project =
+    typeof credential.projectId === 'string' && credential.projectId !== ''
+      ? { id: credential.projectId }
+      : typeof credential.project === 'string' && credential.project !== ''
+        ? { name: credential.project, domain: { name: domain(credential.projectDomain) } }
+        : null;
+  return {
+    method: 'password',
+    user: { name, password, domain: { name: domain(credential.userDomain) } },
+    project,
+  };
+}
+
+/** The Keystone `POST /v3/auth/tokens` body for one grant. */
+function keystoneBody(grant: KeystoneGrant): Record<string, unknown> {
+  if (grant.method === 'application_credential')
+    return {
+      auth: {
+        identity: {
+          methods: ['application_credential'],
+          application_credential: { id: grant.id, secret: grant.secret },
+        },
+      },
+    };
+  return {
+    auth: {
+      identity: { methods: ['password'], password: { user: grant.user } },
+      ...(grant.project ? { scope: { project: grant.project } } : {}),
+    },
+  };
+}
+
+/**
+ * A cached Keystone session: the subject token plus, when the pack follows the catalog, the
+ * address of every API the token grants. An application credential authenticates no user
+ * (Keystone answers `user: null`), so one entry holds only the addresses a **route** can be
+ * joined onto — never the token, which the cache value already carries.
+ */
+
+type KeystoneSession = {
+  subject: string;
+  base: string | null;
+  /** `prefix -> catalog endpoint`, longest prefix first, when the pack routes per service. */
+  services: KeystoneServiceRoutes | null;
+};
+
+function keystoneSession(value: string | null): KeystoneSession | null {
+  if (value === null) return null;
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (parsed === null || typeof parsed !== 'object') return null;
+    const row = parsed as { subject?: unknown; base?: unknown; services?: unknown };
+    if (typeof row.subject !== 'string' || row.subject === '') return null;
+    const base = typeof row.base === 'string' ? row.base : null;
+    const services =
+      Array.isArray(row.services) && row.services.every(
+        (entry) => Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'string',
+      )
+        ? (row.services as Array<[string, string]>)
+        : null;
+    return { subject: row.subject, base, services };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * OpenStack Keystone v3: sign in once with the grant the secret carries, keep the token until
+ * it expires, and read the service catalog so the API calls address the endpoints the token
+ * grants rather than a hard-coded host.
  */
 async function keystone(
   auth: Extract<AuthConfig, { kind: 'keystone-v3' }>,
@@ -789,56 +1045,36 @@ async function keystone(
   now: number,
 ): Promise<AuthResult> {
   const raw = await deps.secrets.get(auth.secret);
-  let credential: {
-    username?: unknown;
-    password?: unknown;
-    project?: unknown;
-    projectId?: unknown;
-    userDomain?: unknown;
-    projectDomain?: unknown;
-  };
+  let credential: Parameters<typeof keystoneGrant>[0];
   try {
     credential = JSON.parse(raw) as typeof credential;
+    if (credential === null || typeof credential !== 'object')
+      throw new ProviderAuthError('provider_credentials');
   } catch {
     throw new ProviderAuthError('provider_credentials');
   }
-  const name = credential.username;
-  const password = credential.password;
-  if (
-    typeof name !== 'string' ||
-    name === '' ||
-    typeof password !== 'string' ||
-    password.length < 8 ||
-    password.length > 1024
-  )
-    throw new ProviderAuthError('provider_credentials');
-  const domain = (value: unknown) =>
-    typeof value === 'string' && value !== '' ? value : 'Default';
+  const grant = keystoneGrant(credential);
   const cacheKey = (await tokenKey(auth, deps))!;
-  let cached = deps.tokens.read(cacheKey);
+  let cached: KeystoneSession | null = keystoneSession(deps.tokens.read(cacheKey));
   if (cached === null) {
-    const user = { name, password, domain: { name: domain(credential.userDomain) } };
-    const project =
-      typeof credential.projectId === 'string' && credential.projectId !== ''
-        ? { id: credential.projectId }
-        : typeof credential.project === 'string' && credential.project !== ''
-          ? { name: credential.project, domain: { name: domain(credential.projectDomain) } }
-          : null;
+    // The exchange happens at the pack's own identity host: its declared `tokenOrigin` (a
+    // catalog that keeps Keystone on the identity host while the API lives elsewhere), or
+    // the pack origin every route is addressed at. The deployment pins that host.
+    const identity = auth.tokenOrigin === undefined ? request.url.origin : auth.tokenOrigin;
     // `new URL(path, origin)` follows `//host` and `@`; the resolved origin decides.
-    const tokenUrl = new URL(auth.tokenPath, request.url.origin);
-    if (tokenUrl.origin !== request.url.origin) throw new ProviderAuthError('provider_credentials');
-    const response = await (deps.fetch ?? fetch)(
-      tokenUrl.href,
-      {
-        method: 'POST',
-        redirect: 'manual',
-        signal: AbortSignal.timeout(10_000),
-        headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify({
-          auth: { identity: { methods: ['password'], password: { user } }, ...(project ? { scope: { project } } : {}) },
-        }),
-      },
-    ).catch(() => {
+    const tokenUrl = new URL(auth.tokenPath, identity);
+    // The identity host is pinned like every other exchange: an allowlisted but private
+    // address (a deployment pin that names one) must never receive the credential.
+    if (tokenUrl.origin !== identity)
+      throw new ProviderAuthError('provider_credentials');
+    pinned(tokenUrl, deps.origins.tokenOrigins);
+    const response = await (deps.fetch ?? fetch)(tokenUrl.href, {
+      method: 'POST',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(10_000),
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify(keystoneBody(grant)),
+    }).catch(() => {
       throw new ProviderAuthError('provider_auth_failed');
     });
     const subject = response.headers.get(auth.subjectTokenHeader);
@@ -853,17 +1089,51 @@ async function keystone(
       !Number.isFinite(Date.parse(expiresAt))
     )
       throw new ProviderAuthError('provider_auth_failed');
-    const base = auth.catalogOrigin ? catalogBase(body, auth, deps.origins) : null;
+    const [base, services] = auth.catalogOrigin
+      ? catalogAddresses(body, auth, deps.origins)
+      : ([null, null] as const);
     const lifetime = Math.floor((Date.parse(expiresAt) - now) / 1000);
-    deps.tokens.write(cacheKey, JSON.stringify({ subject, base: base?.href ?? null }), Math.max(lifetime, 60));
-    cached = JSON.stringify({ subject, base: base?.href ?? null });
+    deps.tokens.write(
+      cacheKey,
+      JSON.stringify({
+        subject,
+        base: base?.href ?? null,
+        ...(services === null ? {} : { services }),
+      }),
+      Math.max(lifetime, 60),
+    );
+    cached = { subject, base: base?.href ?? null, services };
   }
-  const { subject, base } = JSON.parse(cached) as { subject: string; base: string | null };
+  const session = cached!;
   return {
     ...noAuth,
-    headers: assertSafeValues({ [auth.header]: auth.prefix + subject }),
-    base: base === null ? null : new URL(base),
+    headers: assertSafeValues({ [auth.header]: auth.prefix + session.subject }),
+    // The address a route is joined onto. A per-service pack answers from the route's own
+    // prefix; every other shape keeps the one `serviceType` endpoint.
+    base: keystoneBase(request.url, session),
   };
+}
+
+/**
+ * The address this request is joined onto. With `serviceEndpoints`, the longest declared
+ * prefix that the resolved route starts with decides; any other route belongs to the
+ * `serviceType` endpoint the catalog also names. Without the map, that one endpoint serves
+ * every route.
+ */
+function keystoneBase(
+  target: URL,
+  cached: KeystoneSession,
+): URL | null {
+  if (cached.services !== null && cached.services.length > 0) {
+    // A route under a declared service prefix goes to that service. Every other route is a
+    // core API the `serviceType` endpoint itself carries (Nova's `/servers`, `/flavors`,
+    // `/os-keypairs`, ...), so it is joined onto that endpoint.
+    const match = cached.services.find(
+      ([prefix]) => target.pathname === prefix || target.pathname.startsWith(prefix + '/'),
+    );
+    return new URL(match === undefined ? cached.base! : match[1]);
+  }
+  return cached.base === null ? null : new URL(cached.base);
 }
 
 function pointer(value: unknown, path: string): unknown {
@@ -875,18 +1145,23 @@ function pointer(value: unknown, path: string): unknown {
   return current;
 }
 
-/** The one public/internal endpoint of the requested service in the token's catalog. */
-function catalogBase(
+/**
+ * The one public/internal endpoint of one catalog service type in the token's catalog. The
+ * endpoint must be https, carry no credentials/query, be a deployment-pinned catalog origin
+ * and not be a private address; zero or several matches fail closed.
+ */
+function catalogEndpoint(
   body: unknown,
   auth: Extract<AuthConfig, { kind: 'keystone-v3' }>,
   origins: OriginPolicy,
+  serviceType: string,
 ): URL {
   const catalog = pointer(body, '/token/catalog');
   if (!Array.isArray(catalog)) throw new ProviderAuthError('provider_auth_failed');
   const matches: URL[] = [];
   for (const service of catalog) {
     if (!service || typeof service !== 'object') continue;
-    if ((service as { type?: unknown }).type !== auth.serviceType) continue;
+    if ((service as { type?: unknown }).type !== serviceType) continue;
     const endpoints = (service as { endpoints?: unknown }).endpoints;
     if (!Array.isArray(endpoints)) continue;
     for (const endpoint of endpoints) {
@@ -918,3 +1193,30 @@ function catalogBase(
   if (matches.length !== 1) throw new ProviderAuthError('provider_auth_failed');
   return matches[0]!;
 }
+
+/**
+ * The catalog addresses a request may be joined onto: the `serviceType` endpoint every
+ * route falls back to, and — for a pack that declares `serviceEndpoints` — each declared
+ * service's own endpoint, keyed by its route prefixes (longest first).
+ */
+function catalogAddresses(
+  body: unknown,
+  auth: Extract<AuthConfig, { kind: 'keystone-v3' }>,
+  origins: OriginPolicy,
+): readonly [URL, KeystoneServiceRoutes | null] {
+  const base = catalogEndpoint(body, auth, origins, auth.serviceType);
+  const declared = auth.serviceEndpoints;
+  if (declared === undefined) return [base, null];
+  const prefixes: Array<[string, string]> = [];
+  for (const entry of declared) {
+    // Each declared service must name exactly one endpoint, or the pack is refused: a lease
+    // whose teardown cannot address its own service must never be accepted.
+    const endpoint = catalogEndpoint(body, auth, origins, entry.type);
+    prefixes.push([entry.prefix, endpoint.href]);
+  }
+  prefixes.sort(([a], [b]) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0));
+  return [base, prefixes];
+}
+
+type KeystoneServiceRoutes = ReadonlyArray<[string, string]>;
+

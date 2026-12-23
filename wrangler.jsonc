@@ -22,6 +22,8 @@
     "LEASE_MAX_TTL_SECONDS": "604800",
     // Lease-only is the default. Set false (and MAX_PERSISTENT) to manage persistent servers.
     "LEASE_ONLY": "true",
+    // Signed deadline extensions move this relay's own teardown alarm; on by default.
+    "LEASE_EXTENSIONS": "true",
     // The daily Durable Object SQLite row-write ceiling for the 80% admission breaker.
     // 100000 is the Workers Free limit; raise it on Workers Paid, or set "unlimited" to
     // disable the breaker. The last 20% of the day is reserved for deletion and the reaper.

@@ -1,6 +1,43 @@
 # Changelog
 
-## Unreleased
+## 2.4.0
+
+- **Signed lease extension.** `POST /v1/monovps/leases/{leaseId}/extend { requestId,
+  extendBySeconds }` moves this relay's own teardown alarm by the signed increment, so the
+  control plane can keep a lease alive and the relay still reaps it at the deadline it holds.
+  2.3.0 reserved the route and refused it (`403 path_denied`); 2.4.0 serves it.
+- That route is advertised as the `x-monovps-lease-extend-seconds` capability header on
+  `/v1/info`, with the same TTL window `/v1/info` already publishes. A control plane never
+  moves a deadline on a relay that omits it: it refuses with `409 relay_upgrade_required` and
+  nothing changes. `LEASE_EXTENSIONS=false` turns the capability and the route off.
+- A negative increment is an **undo**, and it must name the forward move it reverses in
+  `undoes` (the forward's `requestId`). The relay applies an undo only while that move is still
+  the last one the lease applied, and otherwise changes nothing and answers the recorded lease.
+  A negative increment without `undoes`, or a positive one with it, is `400 invalid_body`. An
+  undo therefore can never move a deadline on its own authority, so a control plane cannot use
+  one to reap a lease early. A future anti-entropy pass would use the same undo (not shipped
+  yet). Every move is idempotent on the extension's `requestId`: a retry answers
+  the recorded lease, and the key never appears in the lease JSON. A deleted,
+  tearing-down, absent or already-expired lease is refused, and so is a forward move outside
+  the advertised window.
+- No pack's `minimumLeaseVersion` changes for this: the capability is a header, not a pack
+  feature.
+- OpenStack Keystone v3 packs may authenticate with an **application credential**
+  (`methods: ['application_credential']`) instead of a password. The token is cached per
+  secret value, renewed once on a `401`, and never written to logs or receipts.
+- Catalog-following packs route each request to the service endpoint named in the
+  Keystone catalog (`serviceEndpoints`). Every forward goes through one join and one pin:
+  the target origin must be a declared catalog origin and must not be a private, loopback,
+  link-local, CGN, multicast or reserved address (IPv4-mapped, IPv4-compatible and NAT64
+  IPv6 forms are unwrapped and checked as IPv4). A route that matches no declared service
+  goes to the pack's `serviceType` endpoint, and one whose version prefix that endpoint
+  cannot serve is refused.
+- New deploy-time pins for such packs: `TOKEN_ORIGIN` (the Keystone origin) and
+  `CATALOG_ORIGINS` (the service origins the catalog may name).
+- Packs that need these features declare `minimumLeaseVersion: '2.4.0'`; a 2.3.0 relay
+  refuses them with `relay_pack_invalid`. Existing packs are unchanged.
+
+## 2.3.0
 
 - The relay now enforces the 80% daily SQLite row-write circuit breaker: it counts the rows
   every statement writes, and at 80% of `RELAY_DAILY_SQL_WRITE_LIMIT` (default `100000`,
@@ -86,7 +123,7 @@
 
 - New local endpoint `POST /v1/monovps/emergency/reap`, authenticated only by the
   customer-held `OPERATOR_EMERGENCY_TOKEN` (constant-time compare). It makes no request to
-  MonoVPS, so it works while `api.monovps.com` is unreachable or dead.
+  MonoVPS, so it works while the PoolFuse API is unreachable or dead.
 - The reap lists the provider inventory through the installed pack, deletes every server
   carrying this relay's lease marker with the pack's deletion recipe, and confirms the
   provider answers `404`. Servers without the lease marker are untouched. A cascade

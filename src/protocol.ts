@@ -1,4 +1,4 @@
-export const version = '2.3.0';
+export const version = '2.4.0';
 /** The signed-request/`configHash` protocol revision. Independent of the release version. */
 export const protocolVersion = '2';
 export const windowMs = 60_000;
@@ -28,6 +28,14 @@ export function leaseTtlBounds(env: {
       : maxLeaseTtlSeconds;
   return { min, configuredMax, max };
 }
+/**
+ * Whether the relay serves a signed deadline extension. On by default; `LEASE_EXTENSIONS=false`
+ * turns it off, which also removes the capability header, so no control plane moves a deadline
+ * this relay no longer reaps itself.
+ */
+export function leaseExtensionsEnabled(env: { LEASE_EXTENSIONS?: string }) {
+  return env.LEASE_EXTENSIONS?.trim().toLowerCase() !== 'false';
+}
 export const header = {
   key: 'x-monovps-key-id',
   timestamp: 'x-monovps-timestamp',
@@ -40,6 +48,12 @@ export const header = {
   policyVersion: 'x-monovps-policy-hash-version',
   /** Info-response capability: the largest lease TTL this relay accepts, in seconds. */
   leaseMaxTtlSeconds: 'x-monovps-lease-max-ttl-seconds',
+  /**
+   * Info-response capability: the largest lease extension this relay accepts, in seconds.
+   * Present only on a relay that accepts a signed extension (its teardown alarm moves);
+   * a control plane must never extend a lease on a relay that omits it.
+   */
+  leaseExtendSeconds: 'x-monovps-lease-extend-seconds',
   /** Request/response negotiation for the signed v2 info envelope. */
   infoV2: 'x-monovps-info-v2',
   /** Info-response capability: the configuration identity (not the release version). */

@@ -70,6 +70,7 @@ import {
   regionPlaceholder,
   prepareVolumeCreate,
   record,
+  pinnedQuery,
   relayMarkerFor,
   relayMarkerValue,
   rule,
@@ -89,6 +90,7 @@ import {
   SecretStore,
   authorize,
   invalidateToken,
+  isPrivateHost,
   originPolicy,
   packAuth,
   type AuthDependencies,
@@ -367,9 +369,35 @@ export function forwardFailure(error: unknown): { error: string; code?: string }
   return typeof code === 'string' && /^[a-z0-9_]{1,64}$/.test(code) ? { error: name, code } : { error: name };
 }
 
-/** Address `target` at a catalog base that may include its own path prefix. */
-function withBase(base: URL, target: URL) {
-  const prefix = base.pathname.replace(/\/$/, '');
+/**
+ * Address `target` at a catalog base that may include its own path prefix. A catalog
+ * endpoint ends in its service's version segment (`/v2.1` for Nova, `/v3/<project>` for
+ * Cinder), and a pack's routes are the native paths that usually repeat it; the join must
+ * never produce `/v2.1/v2.1/servers`, so a version segment the route already carries is not
+ * added again from the base. Any other base prefix (`/identity`, a deployment's own
+ * sub-path) is always kept.
+ */
+export const VERSION_SEGMENT = /^v\d+(?:\.\d+)?(?:[a-z0-9]*)?$/i;
+/** True for the project-id segment a Cinder endpoint carries after its version (`/v3/<project>`). */
+export const PROJECT_SEGMENT = /^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
+export function withBase(base: URL, target: URL) {
+  const segments = base.pathname.replace(/\/$/, '').split('/').filter(Boolean);
+  const first = target.pathname.split('/').filter(Boolean)[0] ?? '';
+  // The version is the base's last segment, or the one before the project id it carries
+  // (`/v3/<project>`). A route that repeats the version is joined at what precedes it, so
+  // `/v3/<project>/volumes` on a `/v3/<project>` base stays single-prefixed instead of
+  // becoming `/v3/<project>/v3/<project>/volumes`.
+  let versionIndex = segments.length - 1;
+  if (segments.length > 1 && PROJECT_SEGMENT.test(segments[versionIndex] ?? ''))
+    versionIndex -= 1;
+  const version = segments[versionIndex] ?? '';
+  const repeated =
+    VERSION_SEGMENT.test(version) &&
+    VERSION_SEGMENT.test(first) &&
+    first.toLowerCase() === version.toLowerCase();
+  const prefix = (repeated ? segments.slice(0, versionIndex) : segments)
+    .map((segment) => '/' + segment)
+    .join('');
   return new URL(base.origin + prefix + target.pathname + target.search);
 }
 
@@ -607,6 +635,10 @@ function leaseOnlyAllowed(
   if (allowed.keyNameLookup && path === keyPath(pack) &&
       url.search === '?name=' + encodeURIComponent(passwordSuppressionKeyName)) return true;
   if (allowed.anyQuery.includes(path)) return true;
+  // A pack may pin the exact query one of its lease-essential reads carries (a placement
+  // lookup that is a filtered list). Only that literal pair is served; any other query on
+  // the route still fails closed.
+  if (url.search !== '' && pinnedQuery(pack, path, url.search)) return true;
   if (allowed.catalogPath === path)
     return url.searchParams.get('type') === 'distribution' &&
       url.searchParams.getAll('type').length === 1 && !url.searchParams.has('private');
@@ -935,7 +967,7 @@ export class RelayCore implements RelayDispatcher {
   /**
    * The local operator emergency teardown. It deletes every resource that carries this
    * relay's lease marker, using only the installed pack and the provider API: no control
-   * plane request is made, so it works while api.monovps.com is unreachable or dead.
+   * plane request is made, so it works while the PoolFuse API is unreachable or dead.
    *
    * Both sources are swept: leases the ledger recorded (deleted through the stored recipe,
    * which also removes cascaded disks and proves absence) and servers the provider lists
@@ -1176,6 +1208,9 @@ export class RelayCore implements RelayDispatcher {
       // signed body with its exact strict schema. The v2 envelope binds these values.
       [header.policyVersion]: policyHashVersion,
       [header.leaseMaxTtlSeconds]: String(leaseTtlBounds(this.env).max),
+      // A signed lease extension moves this relay's own teardown alarm; until it exists
+      // the capability is absent, so a control plane never extends what it cannot enforce.
+      ...(this.leases.supportsExtend() ? { [header.leaseExtendSeconds]: String(leaseTtlBounds(this.env).max) } : {}),
       [header.configHash]: configHash,
       [header.packHash]: this.loaded.hash,
       [header.maxPersistent]: String(limits.maxPersistent),
@@ -1327,18 +1362,26 @@ export class RelayCore implements RelayDispatcher {
       origins: this.origins,
       packHash: this.loaded?.hash ?? '',
     };
-    const sign = () =>
-      authorize(
+    // The exact address this request reaches, decided once and shared by every send: a
+    // catalog-following credential signs the joined address (so the signature covers the
+    // bytes that are sent) and the transport re-checks that same address. Every relay
+    // forward — an authored route, a create follow-up read, a 404 absence check — goes
+    // through here, so none of them re-derives an origin of its own.
+    let address: URL | null = null;
+    const sign = async () => {
+      const request = await authorize(
         auth,
         { method: nativeMethod, url: target, body: text ?? '', contentType, json: body },
         dependencies,
       );
-    const send = async (request: Awaited<ReturnType<typeof authorize>>) => {
       // A credential that carries a service catalog (OpenStack) addresses the API at the
       // endpoint it grants, not at the identity origin the pack names.
-      const address = request.base === null ? target : withBase(request.base, target);
+      address = request.base === null ? target : this.joined(target, request.base, pack);
+      return request;
+    };
+    const send = async (request: Awaited<ReturnType<typeof authorize>>) => {
       // Whatever the credential resolved, the request may only reach a pinned origin.
-      if (!this.origins.catalogOrigins.has(address.origin))
+      if (address === null || !this.origins.catalogOrigins.has(address.origin))
         throw new Error('Invalid upstream');
       // A form-RPC credential may own the whole body: a `req` envelope plus its fields.
       let outgoing = text;
@@ -1376,8 +1419,10 @@ export class RelayCore implements RelayDispatcher {
     };
     let response = await send(await sign());
     // An exchanged token can be revoked before its advertised expiry, so one 401 retries
-    // once with a fresh exchange. The retry is bounded by `renewed`, never by the status:
-    // an endpoint that answers 401 permanently must cost two calls, not a loop.
+    // once with a fresh exchange. What bounds this today is the **structure**: it is one
+    // `if`, not a loop, so the retry's own answer is never re-examined and a permanent 401
+    // costs two calls. `renewed` is belt-and-braces — it can only ever be false here — kept
+    // so a future edit that wraps this in a loop still cannot renew without bound.
     if (
       !renewed &&
       response.status === 401 &&
@@ -1452,16 +1497,68 @@ export class RelayCore implements RelayDispatcher {
    * A URL the relay re-derives from pack data must resolve to the pinned provider origin.
    * This is the last line of defence behind the schema, which refuses whitespace and
    * protocol-relative paths.
+   *
+   * "The provider origin" is the origin the request will actually reach: for a
+   * catalog-following pack that is the catalog endpoint the credential was granted, which
+   * is a different host from the pack's `endpoint` (Nova `:8774`, Glance `:9292`,
+   * Neutron `:9696`). The pin therefore admits exactly the deployment-pinned
+   * `catalogOrigins`; a pack that does not follow a catalog keeps its single endpoint. A
+   * foreign or private host is refused either way, so widening the pin can never become a
+   * bypass.
    */
   private pinnedUpstream(target: URL, pack: PolicyPack) {
-    const origin = pack.endpoint.origin;
-    if (target.origin !== origin || target.origin !== this.env.CLOUD_API_ORIGIN)
+    const auth = packAuth(pack);
+    const follows = auth.kind === 'keystone-v3' && auth.catalogOrigin;
+    const allowed = follows
+      ? this.origins.catalogOrigins
+      : new Set([pack.endpoint.origin, this.env.CLOUD_API_ORIGIN]);
+    if (!allowed.has(target.origin) || isPrivateHost(target.hostname))
       throw new Error('Invalid upstream');
     return target;
   }
 
+  /**
+   * Join a route onto the catalog endpoint the credential granted. A pack that declares
+   * `serviceEndpoints` routes a route under a declared prefix (`/v2.0/ports` → Neutron) to
+   * that service; every other route is a core API the `serviceType` endpoint itself
+   * carries, and is joined onto it.
+   *
+   * The one route refused is one the base would *rewrite*: a version segment the base
+   * cannot serve (`/v2/images/<id>` on a `/v2.1` compute base would arrive as
+   * `/v2.1/v2/images/<id>`). A caller never asked for that route, so it fails closed
+   * instead of reaching a path the provider does not serve.
+   */
+  private joined(target: URL, base: URL, pack: PolicyPack) {
+    const auth = packAuth(pack);
+    const declared = auth.kind === 'keystone-v3' ? auth.serviceEndpoints : undefined;
+    if (declared !== undefined && declared.length > 0) {
+      const matched = declared.some(
+        (entry: { prefix: string }) =>
+          target.pathname === entry.prefix || target.pathname.startsWith(entry.prefix + '/'),
+      );
+      if (!matched) {
+        // An unmatched route is a core API of the `serviceType` endpoint. It may only
+        // reach that endpoint under a path the endpoint's own version prefix can serve.
+        const versions = base.pathname.split('/').filter((segment) => VERSION_SEGMENT.test(segment));
+        const first = target.pathname.split('/').filter(Boolean)[0] ?? '';
+        if (versions.length > 0 && VERSION_SEGMENT.test(first) && !versions.includes(first))
+          throw new Error('Invalid upstream');
+      }
+    }
+    return this.pinnedUpstream(withBase(base, target), pack);
+  }
+
   private url(path: string, exact?: PolicyPack) {
     return new URL(path, (exact ?? this.pack()).endpoint.origin);
+  }
+
+  /**
+   * Cancel an answer the relay will not forward. A cancelled or locked stream must never
+   * decide an outcome the caller already proved.
+   */
+  private async discard(response: Response) {
+    await response.body?.cancel().catch(() => undefined);
+    return response;
   }
 
   /** The pack's list/read shape for one native resource kind. */
@@ -1518,7 +1615,9 @@ export class RelayCore implements RelayDispatcher {
     // would leak a console password. `server` stays parsed for the checks above; only the
     // forwarded body can lose the declared fields.
     if (this.stripsConsole(pack)) {
-      await response.body?.cancel();
+      // Cancelling a body the relay already read must not undo what the read proved: a
+      // follow-up read that converged here stays converged.
+      await this.discard(response);
       return { response: this.rebuilt(pack, body), server };
     }
     return { response: providerResponse(response), server };
@@ -2019,6 +2118,29 @@ export class RelayCore implements RelayDispatcher {
       leaseIdPattern.test(tail.slice(1))
     )
       return this.exclusive(() => this.leases.requestDelete(tail.slice(1)));
+    // A signed deadline extension: the relay owns the teardown alarm, so only it decides
+    // whether a moved deadline is honoured. A relay that does not advertise the capability
+    // never reaches this branch (it answers `path_denied`), so a control plane can only move a
+    // deadline on a relay that has said it will reap it.
+    if (
+      method === 'POST' &&
+      !url.search &&
+      payload.byteLength &&
+      tail.endsWith('/extend') &&
+      leaseIdPattern.test(tail.slice(1, -'/extend'.length))
+    ) {
+      if (!this.leases.supportsExtend()) return reject(403, 'path_denied');
+      let extension: Json | null;
+      try {
+        extension = record(JSON.parse(new TextDecoder().decode(payload)));
+      } catch {
+        return reject(400, 'invalid_body');
+      }
+      if (!extension) return reject(400, 'invalid_body');
+      return this.exclusive(() =>
+        this.leases.extend(tail.slice(1, -'/extend'.length), extension),
+      );
+    }
     if (method !== 'POST' || tail || url.search) return reject(403, 'path_denied');
     let body: Json | null;
     try {
@@ -2173,8 +2295,7 @@ export class RelayCore implements RelayDispatcher {
       placementList === null
     )
       return reject(403, 'relay_lease_only');
-    const allowed =
-      url.origin === pack.endpoint.origin && rule(pack, method, url.pathname);
+    const allowed = url.origin === pack.endpoint.origin && rule(pack, method, url.pathname);
     if (
       !allowed ||
       (method !== 'GET' && url.search) ||
@@ -2475,7 +2596,7 @@ export class RelayCore implements RelayDispatcher {
     if (server) {
       const managed = await this.managedServer(server[1]!, limits);
       if (!server[2] || !managed.server) return managed.response;
-      await managed.response.body?.cancel();
+      await this.discard(managed.response);
     }
     const action = /^\/v[12]\/actions\/([1-9][0-9]*)$/.exec(path);
     if (
@@ -2569,7 +2690,13 @@ export class RelayCore implements RelayDispatcher {
       }
       if (root === null) return reject(403, 'dependency_scope_required');
     }
-    const dependency = new RegExp(`^${config.dependencyPattern}$`).exec(path);
+    // A pack that declares no dependency pattern serves no dependency route at all; the
+    // `root !== null` guard below is what a dependency read also requires, so both are
+    // needed before `this.dependencies` is ever called.
+    const dependency =
+      config.dependencyPattern === undefined
+        ? null
+        : new RegExp(`^${config.dependencyPattern}$`).exec(path);
     if (dependency && (root !== null || !path.includes('/images')))
       return this.dependencies(url, dependency[1]!, dependency[2], root, limits);
     if (path.startsWith(keyPath(pack))) return this.readKeys(url);

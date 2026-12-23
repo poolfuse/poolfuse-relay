@@ -1169,6 +1169,85 @@ test('a Keystone catalog host must be a deployment-listed origin, never a privat
   }
 });
 
+test('the private-host check runs on bytes, so every IPv6 form that embeds IPv4 is caught', () => {
+  // The WHATWG URL parser rewrites `[::ffff:169.254.169.254]` to `[::ffff:a9fe:a9fe]`, so the
+  // check is fed the normalised literal exactly as the relay sees it.
+  const parsed = (literal) => new URL('https://' + literal).hostname;
+  const privateLiterals = [
+    // v4-mapped, the form the review found accepted.
+    '[::ffff:a9fe:a9fe]',
+    '[::ffff:7f00:1]',
+    '[::ffff:10.0.0.5]',
+    '[::ffff:a00:5]',
+    // v4-compatible (the older `::a.b.c.d`).
+    '[::7f00:1]',
+    '[::a9fe:a9fe]',
+    // NAT64 64:ff9b::/96.
+    '[64:ff9b::a9fe:a9fe]',
+    '[64:ff9b::7f00:1]',
+    // IPv6-only private space.
+    '[fec0::1]',
+    '[fc00::1]',
+    '[fd12:3456::1]',
+    '[fe80::1]',
+    '[ff02::1]',
+    '[::]',
+    '[::1]',
+    // IPv4 written in decimal, hex and octal: the URL parser normalises all of them, and
+    // the check must see the normalised host it is given.
+    '2852039166',
+    '0xa9fea9fe',
+    '0251.0376.0251.0376',
+    '169.254.43518',
+    // The documented IPv4 ranges, boundaries included.
+    '0.0.0.0',
+    '0.255.255.255',
+    '10.0.0.1',
+    '100.64.0.0',
+    '100.127.255.255',
+    '127.0.0.1',
+    '169.254.0.1',
+    '172.16.0.1',
+    '172.31.255.255',
+    '192.0.0.1',
+    '192.168.0.1',
+    '198.18.0.1',
+    '198.19.255.255',
+    '224.0.0.1',
+    '240.0.0.1',
+  ];
+  for (const literal of privateLiterals) {
+    // Bracketed literals are IPv6; a bare numeric/hex/octal/dotted form is IPv4, which the
+    // URL parser normalises to dotted-decimal before the check sees it.
+    const host = literal.startsWith('[')
+      ? parsed(literal)
+      : new URL('https://' + literal).hostname;
+    assert.equal(auth.isPrivateHost(host), true, `${literal} -> ${host}`);
+  }
+  // Public space stays admitted, including the CGN boundary the review warned about:
+  // 100.64/10 is 100.64–100.127; 100.128 and above is ordinary public space.
+  const publicLiterals = [
+    '8.8.8.8',
+    '1.1.1.1',
+    '20.0.0.1',
+    '100.63.255.255',
+    '100.128.0.0',
+    '100.255.255.255',
+    '172.15.255.255',
+    '172.32.0.0',
+    '192.0.1.1',
+    '198.17.255.255',
+    '198.20.0.0',
+    '223.255.255.255',
+  ];
+  for (const literal of publicLiterals) {
+    assert.equal(auth.isPrivateHost(literal), false, literal);
+  }
+  for (const literal of ['[2001:4860::8888]', '[2606:4700::1111]', '[2a00:1450::1]']) {
+    assert.equal(auth.isPrivateHost(parsed(literal)), false, literal);
+  }
+});
+
 test('a token cache entry never crosses packs or token endpoints', async () => {
   let exchanges = 0;
   const fake = async () => {

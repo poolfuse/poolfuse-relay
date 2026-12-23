@@ -136,11 +136,9 @@
     },
     {
       "id": "leafcloud",
-      "version": "1.1.0",
-      "sha256": "e5731ab654ec78f5d0ad54a1bcb828dedba2dcdccc460631bb089e1cbcbbaee9",
-      "origins": [
-        "https://create.leaf.cloud:5000"
-      ]
+      "version": "1.2.0",
+      "sha256": "3370cf4122217feb341b0293d01107d017879202eb20a4871fd4cbfd405c3579",
+      "origins": ["https://create.leaf.cloud:8774", "https://create.leaf.cloud:5000"]
     },
     {
       "id": "lightning",

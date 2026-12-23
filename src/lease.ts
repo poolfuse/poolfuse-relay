@@ -23,6 +23,7 @@ import type { PolicyPack } from './packs/schema';
 import { leaseMigrations, leaseSchema } from './schema';
 import {
   header,
+  leaseExtensionsEnabled,
   leaseTtlBounds,
   maxLeaseTtlSeconds,
   reject,
@@ -113,6 +114,8 @@ type LeaseRow = {
   attempts: string | null;
   /** The primary public IPv4 the lease was accepted with (`rules.ipv4Field`), if any. */
   publicAddress: string | null;
+  /** The request key of the last applied deadline move, for idempotent replay. */
+  lastExtendRequestId: string | null;
   dueAt: number;
 };
 
@@ -124,6 +127,8 @@ export type LeasePacks = {
 };
 
 type LeaseEnv = {
+  /** `LEASE_EXTENSIONS=false` stops advertising and serving a signed deadline move. */
+  LEASE_EXTENSIONS?: string;
   LEASE_MIN_TTL_SECONDS?: string;
   LEASE_MAX_TTL_SECONDS?: string;
   MAX_HOURLY_MICRO_USD?: string;
@@ -539,6 +544,8 @@ function leaseJson(provider: string, row: LeaseRow, now: number) {
     packRepairedAt,
     attempts,
     publicAddress,
+    // The replay key is the relay's own bookkeeping: it is never part of the lease's shape.
+    lastExtendRequestId: _lastExtendRequestId,
     ...lease
   } = row;
   return {
@@ -1525,6 +1532,125 @@ export class LeaseLedger {
         return result('failed', code);
       }
     }
+  }
+
+  /**
+   * Whether this ledger accepts a signed lease extension. When it does, `/v1/info`
+   * advertises the extension bound so a control plane can price one, and `/extend` moves
+   * the teardown alarm this relay owns. The operator can turn it off: a relay whose teardown
+   * alarm is driven by something else must not advertise a capability it cannot keep.
+   */
+  supportsExtend() {
+    return leaseExtensionsEnabled(this.env);
+  }
+
+  /**
+   * A signed deadline move. The relay owns the teardown alarm, so it is the only authority on
+   * when a lease dies: the control plane asks for an increment and this ledger moves its alarm
+   * by exactly that, never compounding a retry.
+   *
+   * `extendBySeconds` is added to the lease's CURRENT deadline, as it is now. The move is
+   * idempotent on `requestId`: the row records the last applied request key and a retry
+   * answers the recorded lease instead of moving the alarm a second time. The key is never
+   * exposed on the lease JSON.
+   *
+   * A NEGATIVE increment is an undo, and it must name the forward move it reverses in
+   * `undoes` (the forward's `requestId`). That is what makes it safe for a control plane to
+   * send one for an outcome it could not observe: an undo whose move is not the last one this
+   * lease applied changes NOTHING and answers the recorded lease. Without the condition, an
+   * undo for a forward the relay refused, or never received, would subtract itself from the
+   * original deadline and reap the server early — possibly before the control plane is done
+   * with it. So an undo can never lower the deadline on its own authority: only the reversal
+   * of a move this relay actually applied.
+   *
+   * Because the undo names its forward, the negative increment is exact in practice: the
+   * control plane computes it as the difference the forward move made, so applying it lands
+   * back on the deadline from before that move. The relay does not store the pre-move
+   * deadline and does not check the arithmetic against one. It checks that `undoes` names the
+   * last move this lease applied, and trusts the signed increment for its size.
+   *
+   * Refused, writing nothing, when the lease is unknown, deleted, tearing down, absent, pruned
+   * or already past its deadline; when the body is malformed (a negative increment without
+   * `undoes`, a positive one with it); when the undo does not reverse the last applied move;
+   * and when a forward move would leave the allowed TTL window.
+   */
+  async extend(id: string, body: Json) {
+    const { requestId, extendBySeconds, undoes } = body;
+    if (typeof requestId !== 'string' || !requestIdPattern.test(requestId))
+      return reject(400, 'invalid_body');
+    if (
+      typeof extendBySeconds !== 'number' ||
+      !Number.isSafeInteger(extendBySeconds) ||
+      extendBySeconds === 0
+    )
+      return reject(400, 'invalid_body');
+    // `undoes` belongs to an undo and to nothing else; a forward move never carries it.
+    const undoing = extendBySeconds < 0;
+    if (undoing ? typeof undoes !== 'string' || !requestIdPattern.test(undoes) : undoes !== undefined)
+      return reject(400, 'invalid_body');
+    if (extendBySeconds > leaseTtlBounds(this.env).max) return reject(400, 'invalid_body');
+    const row = this.get(id);
+    if (!row) return reject(404, 'lease_not_found');
+    // An already-applied request answers the recorded lease: a retry is never a second move.
+    if (row.lastExtendRequestId === requestId)
+      return json({ lease: leaseJson(this.provider, row, this.clock.now()) });
+    // An undo only reverses the move it names, and only while that move is still the last one
+    // this lease applied. Otherwise it writes nothing at all.
+    if (undoing && row.lastExtendRequestId !== undoes)
+      return json({ lease: leaseJson(this.provider, row, this.clock.now()) });
+    // A deleted, pruned, tearing-down, absent or failed lease owns no server to keep alive.
+    if (
+      row.pruneAt !== null ||
+      row.state !== 'active' ||
+      row.deleteRequestedAt !== null ||
+      row.absenceConfirmedAt !== null
+    )
+      return reject(409, 'lease_extend_conflict');
+    const now = this.clock.now();
+    if (row.expiresAt <= now) return reject(409, 'lease_expired');
+    const bounds = leaseTtlBounds(this.env);
+    // `undoes` is validated above, so an undo always names one move here.
+    const undoRequest = undoing ? undoes : null;
+    // An undo brings the deadline back to what it was before its forward move
+    // (`current + extendBySeconds`). A forward may only move later, and an undo may only move
+    // earlier and only by reversing that exact move.
+    const expiresAt = row.expiresAt + extendBySeconds * 1000;
+    if (undoing && expiresAt >= row.expiresAt) return reject(400, 'invalid_body');
+    // An alarm may move inside the lease's own lifetime but never outside the TTL window this
+    // relay advertises, and never to or before now: a deadline already past is a delete. A
+    // forward move that would leave the window is refused, because the control plane priced a
+    // lease this relay would not reap. An undo is bounded by the same window, and by its own
+    // rule that it only ever brings the deadline back to where its forward found it.
+    const ceiling = row.createdAt + bounds.max * 1000;
+    if (expiresAt > ceiling) return reject(409, 'lease_ttl');
+    if (expiresAt <= now) return reject(409, 'lease_expired');
+    try {
+      await this.storage.transaction(async () => {
+        // The applied-check is decided by the UPDATE itself, in the same statement that moves
+        // the deadline: an undo applies only when the move it names is still the last one this
+        // lease applied. No read, and no await, stands between that decision and the write, so
+        // a second move cannot slip in between them. `RETURNING` is what reports whether the
+        // statement matched a row: a Durable Object UPDATE cursor reports no rows either way.
+        const changed = this.sql
+          .exec(
+            `UPDATE leases SET expiresAt = ?, lastExtendRequestId = ?
+              WHERE leaseId = ? AND (?5 IS NULL OR lastExtendRequestId = ?5)
+              RETURNING leaseId`,
+            expiresAt,
+            requestId,
+            id,
+            undoRequest,
+            undoRequest,
+          )
+          .toArray().length;
+        // Only a move that applied re-arms the alarm; an unchanged lease keeps the one it has,
+        // and `schedule` still reads the ledger, so another lease's earlier deadline wins.
+        if (changed) await this.schedule();
+      });
+    } catch {
+      return reject(503, 'lease_alarm_unavailable');
+    }
+    return json({ lease: leaseJson(this.provider, this.get(id)!, this.clock.now()) });
   }
 
   async requestDelete(id: string) {

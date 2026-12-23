@@ -234,6 +234,9 @@ export function readConfig(env = process.env) {
       // Lease-only is the relay default; only an explicit `false` opts out, and a blank
       // value counts as unset.
       LEASE_ONLY: env.LEASE_ONLY?.trim() ? env.LEASE_ONLY : 'true',
+      // Signed deadline extensions are on by default; only an explicit `false` opts out,
+      // and a blank value counts as unset.
+      LEASE_EXTENSIONS: env.LEASE_EXTENSIONS?.trim() ? env.LEASE_EXTENSIONS : 'true',
       // The breaker reads the same name in both runtimes. The local database has no
       // Cloudflare row-write ceiling, so only the Worker accumulates rows against it.
       ...(env.RELAY_DAILY_SQL_WRITE_LIMIT?.trim()

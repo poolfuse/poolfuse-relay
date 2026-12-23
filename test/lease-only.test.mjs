@@ -566,7 +566,7 @@ for (const providerKey of Object.keys(providers)) {
     assert.equal(page.data.leases.length, 1);
     const health = await worker.send('GET', leasePath + '/health');
     assert.equal(health.status, 200);
-    assert.equal(health.data.protocol, '2.3.0');
+    assert.equal(health.data.protocol, '2.4.0');
     // Delete starts the ledger's own deletion; it is not blocked by lease-only.
     const deleted = await worker.send('DELETE', leasePath + '/' + request.leaseId);
     assert.equal(deleted.status, 202);

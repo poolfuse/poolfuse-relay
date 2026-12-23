@@ -35,6 +35,9 @@ ALLOWED_REGIONS = ""
 # Lease-only is the default. Only LEASE_ONLY=false (and MAX_PERSISTENT) manages
 # persistent BYOC servers or a hosting panel.
 LEASE_ONLY = "true"
+# Signed deadline extensions move this relay's own teardown alarm, and are on by default.
+# Set LEASE_EXTENSIONS=false to stop advertising (and serving) a lease extension.
+LEASE_EXTENSIONS = "true"
 MAX_PERSISTENT = "0"
 MAX_LEASED = "10"
 CREATES_PER_HOUR = "30"

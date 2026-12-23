@@ -24,6 +24,9 @@ export const leaseSchema: readonly string[] = [
       pruneAt INTEGER,
       provider TEXT,
       packRepairedAt INTEGER,
+      -- The request key of the last applied deadline move: a retry answers its receipt instead
+      -- of moving the alarm a second time.
+      lastExtendRequestId TEXT,
       dueAt INTEGER GENERATED ALWAYS AS (
         CASE state
           WHEN 'creating' THEN min(expiresAt, nextAttemptAt)
@@ -62,6 +65,7 @@ export const leaseMigrations: readonly string[] = [
   'ALTER TABLE leases ADD COLUMN lastErrorAt INTEGER',
   'ALTER TABLE leases ADD COLUMN provider TEXT',
   'ALTER TABLE leases ADD COLUMN packRepairedAt INTEGER',
+  'ALTER TABLE leases ADD COLUMN lastExtendRequestId TEXT',
   'ALTER TABLE leases ADD COLUMN candidateIndex INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE leases ADD COLUMN attempts TEXT',
   'ALTER TABLE leases ADD COLUMN publicAddress TEXT',
