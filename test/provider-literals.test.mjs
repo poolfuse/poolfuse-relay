@@ -29,6 +29,7 @@ test('the relay source carries no provider literals or native routes', async () 
       );
       const nativeOnly = code
         .replaceAll('/v1/info', '')
+        .replaceAll('/v1/relay/account', '')
         .replaceAll('/v1/monovps/leases', '')
         .replaceAll('/v1/monovps/receipts', '')
         .replaceAll('/v1/monovps/emergency/reap', '');

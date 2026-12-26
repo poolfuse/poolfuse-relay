@@ -14,35 +14,85 @@ const wrangler = require.resolve('wrangler');
 const { Miniflare } = require(require.resolve('miniflare', { paths: [wrangler] }));
 const { build } = require(require.resolve('esbuild', { paths: [wrangler] }));
 
+/** The relay source this harness boots, unless a suite hands it a published release. */
+const sourceRoots = new Map();
+
+/**
+ * Build one relay Worker from a source tree. The default is this repository's own
+ * `oss/byok-relay`. A monorepo-only suite may pass another tree (a published release's),
+ * so the bytes under test are that release's and not a re-rendering of today's source; a
+ * tree without its own dependencies must be given them by the caller (a published relay
+ * repository's own `pnpm install`), because this file never reaches out of the relay.
+ */
+async function buildRelay(resolveDir) {
+  const cached = sourceRoots.get(resolveDir);
+  if (cached) return cached;
+  const built = await build({
+    stdin: {
+      contents: `
+        import worker, { RelayState as State } from './src/index.ts';
+        export default worker;
+        export class RelayState extends State {
+          async runDue(sql, ...bindings) {
+            if (sql) this.ctx.storage.sql.exec(sql, ...bindings);
+            await this.alarm();
+          }
+          async exec(sql, ...bindings) {
+            return this.ctx.storage.sql.exec(sql, ...bindings).toArray();
+          }
+          async leaseRow(leaseId) {
+            return this.ctx.storage.sql
+              .exec('SELECT * FROM leases WHERE leaseId = ?', leaseId)
+              .toArray()[0];
+          }
+          // The harness names ONE instant for the relay's own due sweep, without waiting for
+          // a real alarm: a lease whose deadline is behind that instant is cleaned up here.
+          async runDueAt(atMs) {
+            const real = Date.now;
+            Date.now = () => atMs;
+            try {
+              await this.alarm();
+            } finally {
+              Date.now = real;
+            }
+          }
+          async fetch(request) {
+            const url = new URL(request.url);
+            if (url.pathname.endsWith('/leaseRow'))
+              return Response.json(
+                this.ctx.storage.sql
+                  .exec('SELECT * FROM leases WHERE leaseId = ?', url.searchParams.get('leaseRow') ?? '')
+                  .toArray()[0] ?? null,
+              );
+            if (url.pathname.endsWith('/runDue')) {
+              await this.runDueAt(Number(request.headers.get('x-harness-at')));
+              return Response.json({ ran: true });
+            }
+            if (url.pathname.endsWith('/exec')) {
+              return Response.json(
+                this.ctx.storage.sql
+                  .exec(url.searchParams.get('sql') ?? '', ...JSON.parse(url.searchParams.get('bind') ?? '[]'))
+                  .toArray(),
+              );
+            }
+            return new Response(null, { status: 404 });
+          }
+        }
+      `,
+      resolveDir,
+    },
+    bundle: true,
+    format: 'esm',
+    write: false,
+    external: ['cloudflare:workers'],
+  });
+  sourceRoots.set(resolveDir, built);
+  return built;
+}
+
 const {
   outputFiles: [bundle],
-} = await build({
-  stdin: {
-    contents: `
-      import worker, { RelayState as State } from './src/index.ts';
-      export default worker;
-      export class RelayState extends State {
-        async runDue(sql, ...bindings) {
-          if (sql) this.ctx.storage.sql.exec(sql, ...bindings);
-          await this.alarm();
-        }
-        async exec(sql, ...bindings) {
-          return this.ctx.storage.sql.exec(sql, ...bindings).toArray();
-        }
-        async leaseRow(leaseId) {
-          return this.ctx.storage.sql
-            .exec('SELECT * FROM leases WHERE leaseId = ?', leaseId)
-            .toArray()[0];
-        }
-      }
-    `,
-    resolveDir: new URL('..', import.meta.url).pathname,
-  },
-  bundle: true,
-  format: 'esm',
-  write: false,
-  external: ['cloudflare:workers'],
-});
+} = await buildRelay(new URL('..', import.meta.url).pathname);
 
 const sha256 = async (value) =>
   Buffer.from(await crypto.subtle.digest('SHA-256', value)).toString('hex');
@@ -55,8 +105,10 @@ const sha256 = async (value) =>
  */
 export async function startRelay(
   t,
-  { pack, origin, connectionId, bindings = {}, provider, expectOrigins },
+  { pack, origin, connectionId, bindings = {}, provider, expectOrigins, source },
 ) {
+  // `source` boots a published relay release instead of this repository's source.
+  const script = source === undefined ? bundle.text : (await buildRelay(source)).outputFiles[0].text;
   const key = await crypto.subtle.generateKey('Ed25519', false, ['sign', 'verify']);
   const raw = await crypto.subtle.exportKey('raw', key.publicKey);
   const keyId = await sha256(raw);
@@ -68,9 +120,20 @@ export async function startRelay(
   const calls = [];
   const worker = new Miniflare({
     modules: true,
-    script: bundle.text,
+    script,
     compatibilityDate: '2026-03-13',
     durableObjects: { RELAY_STATE: { className: 'RelayState', useSQLite: true } },
+    // The harness's own read of one lease row, for reconciliation feeds, and the forwarded
+    // calls, both served by the SAME object instance (`getByName('relay')`) the relay and the
+    // harness address: the harness wraps the Worker so every release answers them, including
+    // the ones whose tree predates the helper.
+    serviceBindings: {
+      RELAY_STATE_CONTROL: (request) =>
+        worker
+          .getDurableObjectNamespace('RELAY_STATE')
+          .getByName('relay')
+          .fetch(request),
+    },
     bindings: {
       RELAY_PACK: pack,
       MONOVPS_PUBLIC_KEY: Buffer.from(raw).toString('base64'),
@@ -99,8 +162,38 @@ export async function startRelay(
   return {
     calls,
     origins,
+    /** The Worker itself, for a caller that signs its own requests (the control-plane transport). */
+    fetch: (url, init) => worker.dispatchFetch(url, init),
     get control() {
       return control;
+    },
+    /**
+     * One lease row of the relay's own ledger, read on this object instance. The harness
+     * supplies the read, so it answers on every release it boots, including the published
+     * ones whose source predates the helper.
+     */
+    async leaseRow(leaseId) {
+      const response = await control.fetch(
+        `https://relay-state/?leaseRow=${encodeURIComponent(leaseId)}`,
+      );
+      return response.json();
+    },
+    /**
+     * The relay's own due sweep at ONE instant, as its alarm would run it when a deadline
+     * passes: no control-plane call, no route of the relay's `/v1` surface.
+     */
+    async runDue(atMs) {
+      await control.fetch('https://relay-state/?runDue', {
+        headers: { 'x-harness-at': String(atMs) },
+      });
+    },
+    /**
+     * One statement on the relay's ledger: the caps and budgets a customer's relay holds
+     * for itself, changed on the instance the relay reads.
+     */
+    async controlExec(sql, ...bindings) {
+      const query = new URLSearchParams({ sql, bind: JSON.stringify(bindings) });
+      return (await control.fetch(`https://relay-state/?exec&${query}`)).json();
     },
     async send(method, path, data) {
       const body = data === undefined ? undefined : JSON.stringify(data);

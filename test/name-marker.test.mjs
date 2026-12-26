@@ -276,22 +276,20 @@ test('a lease only claims the server carrying its own name', async (t) => {
   assert.equal(row.state, 'creating');
 });
 
-test('teardown refuses to delete a server whose name no longer matches the lease', async (t) => {
+test('a proven lease deletes the server it finished on after that server is renamed', async (t) => {
+  // A marker is a per-row statement that can change; the lease's own record cannot. A
+  // server this lease created and finished on is deleted by the exact id it recorded, and
+  // a rename between the create and the delete takes nothing away from that.
   const worker = await fixture(t);
   const request = createBody();
   assert.equal((await worker.send('POST', routes, request)).status, 201);
-  // Someone renames the server between the create and the delete.
   worker.native.server = { ...worker.native.server, name: 'renamed-by-hand' };
   await worker.send('DELETE', routes + '/' + request.leaseId);
   await worker.control.runDue();
   const row = await worker.lease(request.leaseId);
-  assert.equal(row.state, 'needs_attention');
-  assert.equal(row.lastError, 'teardown_ownership_lost');
-  assert.ok(worker.native.server, 'the unowned server is never deleted: ' + worker.calls.join(','));
-  assert.equal(
-    worker.calls.filter((call) => call === 'DELETE ' + servers + '/41').length,
-    0,
-  );
+  assert.equal(row.state, 'deleted', JSON.stringify(row));
+  assert.equal(worker.native.server, null);
+  assert.equal(worker.calls.filter((call) => call === 'DELETE ' + servers + '/41').length >= 1, true);
 });
 
 test('an unmanaged server on the account is neither deleted nor listed as the relay\'s', async (t) => {
@@ -336,22 +334,19 @@ test('a persistent create outside the ownership prefix is refused', async (t) =>
   );
 });
 
-test('teardown refuses a server whose name extends the lease name', async (t) => {
+test('a proven lease deletes the server it finished on after its name is extended', async (t) => {
+  // Renaming the server to the lease name plus a suffix makes it a differently NAMED
+  // server, not a different one: the id the lease recorded from its own create identifies
+  // it exactly, and that is what the delete addresses. The exact-comparison invariant of
+  // every OTHER read is pinned in name-marker-exact.test.mjs.
   const worker = await fixture(t);
   const request = createBody();
   assert.equal((await worker.send('POST', routes, request)).status, 201);
-  // Renaming the server to the lease name plus a suffix makes it a different server. The
-  // ownership check must refuse the delete, exactly as it refuses an unrelated rename; the
-  // exact-comparison invariant itself is pinned in name-marker-exact.test.mjs.
   worker.native.server = { ...worker.native.server, name: request.create.name + '-extra' };
   await worker.send('DELETE', routes + '/' + request.leaseId);
   await worker.control.runDue();
   const row = await worker.lease(request.leaseId);
-  assert.equal(row.state, 'needs_attention');
-  assert.equal(row.lastError, 'teardown_ownership_lost');
-  assert.ok(worker.native.server, 'the prefixed-but-different server is never deleted');
-  assert.equal(
-    worker.calls.filter((call) => call === 'DELETE ' + servers + '/41').length,
-    0,
-  );
+  assert.equal(row.state, 'deleted', JSON.stringify(row));
+  assert.equal(worker.native.server, null);
+  assert.equal(worker.calls.filter((call) => call === 'DELETE ' + servers + '/41').length >= 1, true);
 });

@@ -21,17 +21,13 @@
       "id": "brightbox",
       "version": "1.1.0",
       "sha256": "80d25c502962a59d91a3eb07106c23c366713daed53a51acf9a54e833494c848",
-      "origins": [
-        "https://api.gb1.brightbox.com"
-      ]
+      "origins": ["https://api.gb1.brightbox.com"]
     },
     {
       "id": "civo",
-      "version": "1.1.0",
-      "sha256": "7736b39198df1d9a29f88f5b4cf435ee6880114fb96f8a7db522397082d127d3",
-      "origins": [
-        "https://api.civo.com"
-      ]
+      "version": "1.3.0",
+      "sha256": "e1d4dbe732422d916cb5c42fe4a17080754a336672573d5a20fc8d1b422706c1",
+      "origins": ["https://api.civo.com"]
     },
     {
       "id": "cleura",
@@ -45,9 +41,7 @@
       "id": "cloudscale",
       "version": "1.1.0",
       "sha256": "52ad7a04662dafc27ed3991ec72be78efc13d0fbceabe189f1e5f735a33abf15",
-      "origins": [
-        "https://api.cloudscale.ch"
-      ]
+      "origins": ["https://api.cloudscale.ch"]
     },
     {
       "id": "datapasa",
@@ -59,11 +53,9 @@
     },
     {
       "id": "digitalocean",
-      "version": "1.1.0",
-      "sha256": "22da458f7e4d1c2a8b53f7df6cf8bd765af7af80c4eba24863bfb7a2b38c01dd",
-      "origins": [
-        "https://api.digitalocean.com"
-      ]
+      "version": "1.2.0",
+      "sha256": "e02dbf7f1748c48855ecba9a8c426e9d55ed037423107e9ad9c18251391527b9",
+      "origins": ["https://api.digitalocean.com"]
     },
     {
       "id": "evroc",
@@ -76,8 +68,8 @@
     },
     {
       "id": "exoscale",
-      "version": "1.1.0",
-      "sha256": "bf52b576d4210afc4a3be68a6e15ca5cc098e16d3b1f7bc015d9baf5b3b64b5a",
+      "version": "1.2.0",
+      "sha256": "79f540d13fa48a2ded3d20ed5d976fb909d9f8144624ddc0c644975ae27391b3",
       "origins": ["https://api-ch-gva-2.exoscale.com"]
     },
     {
@@ -92,14 +84,12 @@
       "id": "gandi",
       "version": "1.1.0",
       "sha256": "f1dcd09eb3beca8e1413c80bdbcc80b580b79af806a7ce49f61f722485cc45a4",
-      "origins": [
-        "https://keystone.sd6.api.gandi.net:5000"
-      ]
+      "origins": ["https://keystone.sd6.api.gandi.net:5000"]
     },
     {
       "id": "gcp",
-      "version": "1.1.0",
-      "sha256": "b228675e95ca465490a2c3f8a5f0d9b68215c08963784f8535ae137485d34f65",
+      "version": "1.2.0",
+      "sha256": "f049396b998ee8d475be4ad65f7bec1519a56600cde1c2fcd433852707a7bcb4",
       "origins": ["https://compute.googleapis.com", "https://oauth2.googleapis.com"]
     },
     {
@@ -112,11 +102,9 @@
     },
     {
       "id": "hetzner",
-      "version": "1.1.0",
-      "sha256": "b23d948f76d5e53da0a998f70075b815cf7e52bdd52e8e972d6686a0dea09d99",
-      "origins": [
-        "https://api.hetzner.cloud"
-      ]
+      "version": "1.2.0",
+      "sha256": "fdbaa4a4246f721eb6e20efa393fa65f0d31b5a4fa4e6f6eb326a8a34619a155",
+      "origins": ["https://api.hetzner.cloud"]
     },
     {
       "id": "hyperbolic",
@@ -158,11 +146,9 @@
     },
     {
       "id": "linode",
-      "version": "1.1.0",
-      "sha256": "cbf8c58170d853dd757ed1874547ab6930a252b36550b9cd9ef2f23ddfd65926",
-      "origins": [
-        "https://api.linode.com"
-      ]
+      "version": "1.3.0",
+      "sha256": "c40c3cbf16201b291027cad0d511f89ca16f01171a1429bcfbd273147c8e5c1d",
+      "origins": ["https://api.linode.com"]
     },
     {
       "id": "massed",
@@ -191,11 +177,9 @@
     },
     {
       "id": "scaleway",
-      "version": "1.1.0",
-      "sha256": "5de4e323782dc43c7587a00550025cd86f939e35b6b86cabb988e77cf9d2a0b6",
-      "origins": [
-        "https://api.scaleway.com"
-      ]
+      "version": "1.3.0",
+      "sha256": "e33c547c4a28e38a4d5be87a7b46fe9c440cb419a17bbab7f7a238a5831c0f9d",
+      "origins": ["https://api.scaleway.com"]
     },
     {
       "id": "tencent",
@@ -233,9 +217,7 @@
       "id": "vultr",
       "version": "1.1.0",
       "sha256": "45814dc025df220fe09f8f40ce1a6515674dbff3c8894cb60702b31a95252c76",
-      "origins": [
-        "https://api.vultr.com"
-      ]
+      "origins": ["https://api.vultr.com"]
     },
     {
       "id": "ibm",

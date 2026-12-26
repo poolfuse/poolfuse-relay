@@ -106,7 +106,7 @@ test('relay interpreter does not branch on provider literals', async () => {
         const code = source.replaceAll(/\/\*[\s\S]*?\*\//g, '').replaceAll(/\/\/.*$/gm, '');
         assert.doesNotMatch(code, /['"`](?:acme|globex|initech)['"`]/i, path.pathname);
         // The relay's own protocol routes are not upstream provider paths.
-        const nativeOnly = code.replaceAll('/v1/info', '').replaceAll('/v1/monovps/leases', '').replaceAll('/v1/monovps/receipts', '').replaceAll('/v1/monovps/emergency/reap', '');
+        const nativeOnly = code.replaceAll('/v1/info', '').replaceAll('/v1/relay/account', '').replaceAll('/v1/monovps/leases', '').replaceAll('/v1/monovps/receipts', '').replaceAll('/v1/monovps/emergency/reap', '');
         assert.doesNotMatch(nativeOnly, /droplet|flavor|public_net|\/v2\/|\/v1\/|resource_type|reserved_ip/i, path.pathname);
       }
     }

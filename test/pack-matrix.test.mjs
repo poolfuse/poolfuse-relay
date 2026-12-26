@@ -1,6 +1,6 @@
-// The relay pack matrix (`/g/mcbp/specs/wave-2026-12-16/RELAY-PACK-MATRIX.md`, generated
-// from the verified truth JSON) reduced to what the pack schema must express for every
-// enabled provider. Each row builds a minimal pack from its capabilities only: marker
+// The control plane's relay pack matrix (generated from its verified provider truth JSON,
+// a spec this public repository does not ship) reduced to what the pack schema must express
+// for every enabled provider. Each row builds a minimal pack from its capabilities only: marker
 // style, pagination, auth header, create shape. A row that the schema cannot express
 // fails here instead of surfacing one pack at a time.
 import assert from 'node:assert/strict';

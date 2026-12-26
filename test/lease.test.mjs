@@ -278,9 +278,9 @@ test('signs lease routes, reserves and schedules before POST, and runs a repeate
   const worker = await fixture(t);
   const input = createBody();
   const info = await worker.info();
-  assert.equal(info.data.version, '2.4.0');
+  assert.equal(info.data.version, '2.5.0');
   // The lease bound is a capability header, not a field of the signed body.
-  assert.equal(info.headers.get('x-monovps-lease-max-ttl-seconds'), '604800');
+  assert.equal(info.headers.get('x-monovps-lease-max-ttl-seconds'), '2592000');
   assert.equal(info.data.leaseMaxTtlSeconds, undefined);
   assert.deepEqual(Object.keys(info.data).sort(), [
     'guardrails',
@@ -463,7 +463,7 @@ test('re-arms an overdue lease when the alarm was lost across a restart', async 
   );
 });
 
-test('releases a slot only on complete absence and halts when the marker is gone', async (t) => {
+test('releases a slot only on complete absence, and deletes a proven server whose marker it lost', async (t) => {
   const worker = await fixture(t);
   const input = createBody();
   assert.equal((await worker.send('POST', routes, input)).status, 201);
@@ -473,7 +473,8 @@ test('releases a slot only on complete absence and halts when the marker is gone
   const first = await lease(worker, input);
   assert.equal(first.state, 'deleting');
   assert.equal(first.deleteAttempts, 1);
-  assert.equal(first.lastError, 'provider_unavailable');
+  // A refused server delete is named by its answer, like a refused item delete.
+  assert.equal(first.lastError, 'provider_delete_unavailable');
   assert.ok(first.nextAttemptAt - Date.now() > 29_000);
   await rejects(worker.send('POST', routes, createBody('b')), 403, 'server_limit');
 
@@ -482,25 +483,40 @@ test('releases a slot only on complete absence and halts when the marker is gone
   assert.equal((await lease(worker, input)).lastError, 'provider_delete_pending');
   assert.deepEqual(await worker.control.query('SELECT id FROM servers'), [{ id: '41' }]);
 
-  // The exact ID still exists but its lease marker is gone: never mutate or mark it deleted.
-  worker.native.server = null;
-  worker.native.exact = () => Response.json({ server: { id: 41 } });
-  await due(worker, input);
-  const halted = await lease(worker, input);
-  assert.equal(halted.state, 'needs_attention');
-  assert.equal(halted.lastError, 'teardown_ownership_lost');
-  assert.equal(halted.serverId, '41');
-  assert.equal(halted.absenceConfirmedAt, null);
-  assert.equal(halted.deleteAttempts, 3);
-  // The slot stays counted while the provider server may still exist.
-  assert.deepEqual(await worker.control.query('SELECT id FROM servers'), [{ id: '41' }]);
-  await rejects(worker.send('POST', routes, createBody('c')), 403, 'server_limit');
+  // The exact row still answers, but without this lease's marker. This lease was proven (it
+  // was `active` on that server), so the teardown goes on and deletes it: a marker the
+  // provider stopped reporting never keeps a server this lease finished on alive. What still
+  // decides is the server's own absence: while the row answers, the lease stays `deleting`
+  // and the slot stays counted, and only the exact `404` settles it.
+  let deleted = 0;
+  worker.native.server = { ...worker.native.server, labels: {} };
+  worker.native.exact = () =>
+    worker.native.server
+      ? Response.json({ server: worker.native.server })
+      : new Response(null, { status: 404 });
+  worker.native.delete = () => {
+    deleted += 1;
+    worker.native.server = null;
+    return new Response(null, { status: 204 });
+  };
+  await due(worker, input, Date.now() - 1);
+  // The teardown settled on a delete whose answer was not proof yet: its absence read is
+  // what proves it, and the alarm that follows settles the lease.
+  await due(worker, input, Date.now() - 1);
+  const settled = await lease(worker, input);
+  // Each re-issued delete is the recipe restarting after its absence read saw a live row;
+  // the exact server is absent now, so it settles, and the server it deleted is gone.
+  assert.ok(deleted >= 1);
+  assert.equal(settled.state, 'deleted', JSON.stringify(settled));
+  // The final state names that the server went without the marker its create wrote.
+  assert.equal(settled.lastError, 'teardown_server_unproven');
+  assert.ok(settled.absenceConfirmedAt > 0);
+  assert.deepEqual(await worker.control.query('SELECT id FROM servers'), []);
   const status = await health(worker);
-  assert.equal(status.needsAttention, 1);
-  assert.equal(status.overdue, 0);
+  assert.equal(status.needsAttention, 0);
   assert.deepEqual(await worker.send('DELETE', detail(input)), {
     status: 200,
-    data: { lease: halted },
+    data: { lease: settled },
   });
 });
 
@@ -530,34 +546,57 @@ test('re-arms after an unexpected alarm exception and after a provider 5xx', asy
   await due(worker, input);
   const deleting = await lease(worker, input);
   assert.equal(deleting.state, 'deleting');
-  assert.equal(deleting.lastError, 'provider_unavailable');
+  assert.equal(deleting.lastError, 'provider_delete_unavailable');
   assert.equal((await health(worker)).alarmAt, deleting.nextAttemptAt);
 });
 
-test('retrying a revoked token stays deleting and overdue even after the 15 minute backoff plateau', async (t) => {
+test('retrying a revoked token stays overdue and keeps retrying, never parked for a person', async (t) => {
   const worker = await fixture(t);
   const input = createBody();
   assert.equal((await worker.send('POST', routes, input)).status, 201);
   worker.native.delete = () => new Response(null, { status: 401 });
   const expired = Date.now() - 300_100;
-  for (const [index, seconds] of [30, 60, 120, 300, 900, 900].entries()) {
+  // Every attempt is still `deleting`, names the provider answer and is overdue. The wait
+  // climbs 30s, 60s, 120s, 300s, then never more than 15 minutes, for as long as the answer
+  // keeps coming: the relay never stops trying to delete a server that is ours.
+  const waits = [30, 60, 120, 300, 900, 900, 900, 900];
+  for (const [index, seconds] of waits.entries()) {
     const start = Date.now();
     await due(worker, input, expired);
     const row = await lease(worker, input);
     assert.equal(row.state, 'deleting');
     assert.equal(row.deleteAttempts, index + 1);
-    assert.equal(row.lastError, 'provider_unauthorized');
+    // The delete is ordered after its exact server read, so the revoked credential answers
+    // that read first: a refused step is named the same way a refused delete is.
+    assert.equal(row.lastError, 'provider_delete_credentials');
     assert.equal(row.overdue, true);
-    assert.ok(row.nextAttemptAt >= start + seconds * 1000);
-    assert.ok(row.nextAttemptAt <= Date.now() + seconds * 1000);
+    assert.ok(row.nextAttemptAt >= start + seconds * 1000, `${index}: ${row.nextAttemptAt - start}`);
+    assert.ok(row.nextAttemptAt <= Date.now() + seconds * 1000, `${index}: ${row.nextAttemptAt - start}`);
+    // Nothing is ever settled over the server that is still there.
+    assert.equal(row.absenceConfirmedAt, null);
+    assert.equal(row.pruneAt, undefined);
+    assert.deepEqual(await worker.control.query('SELECT id FROM servers'), [{ id: '41' }]);
   }
+  assert.equal((await health(worker)).lastReaperError, 'provider_delete_credentials');
   const status = await health(worker);
-  assert.equal(status.protocol, '2.4.0');
+  assert.equal(status.protocol, '2.5.0');
   assert.equal(status.active, 0);
   assert.equal(status.deleting, 1);
-  assert.equal(status.overdue, 1);
-  assert.equal(status.oldestOverdueAt, expired + 300_000);
-  assert.equal(status.lastReaperError, 'provider_unauthorized');
+  assert.equal(status.needsAttention, 0);
+});
+
+test('a server the lease cannot prove is its own is the one lease parked for a person', async (t) => {
+  const worker = await fixture(t, { minTtl: 1 });
+  const input = { ...createBody('c'), ttlSeconds: 1 };
+  assert.equal((await worker.send('POST', routes, input)).status, 201);
+  // The server was never proven this lease's own (its create answer was never followed to
+  // an `active` row), so its live marker decides — and it carries none.
+  await worker.control.query('UPDATE leases SET serverProven = 0, state = ? WHERE leaseId = ?', 'creating', input.leaseId);
+  worker.native.server = { ...worker.native.server, labels: {} };
+  await due(worker, input, Date.now() - 1);
+  const row = await lease(worker, input);
+  assert.equal(row.state, 'needs_attention');
+  assert.equal(row.lastError, 'teardown_ownership_lost');
   assert.deepEqual(await worker.control.query('SELECT id FROM servers'), [{ id: '41' }]);
 });
 
@@ -591,7 +630,7 @@ test('makes only a definitive rejection plus an empty label lookup terminal and 
 test('bounds TTLs, paginates, and rejects passthrough writes to leases before and after recovery', async (t) => {
   const worker = await fixture(t, { maxServers: 2 });
   const input = createBody();
-  for (const ttlSeconds of [299, 604801, 300.5, '300'])
+  for (const ttlSeconds of [299, 2_592_001, 300.5, '300'])
     await rejects(worker.send('POST', routes, { ...input, ttlSeconds }), 403, 'lease_ttl');
   assert.equal(worker.calls.length, 0);
   await rejects(worker.send('POST', servers, input.create), 403, 'lease_managed');

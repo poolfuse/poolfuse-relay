@@ -10,12 +10,13 @@ const { outputFiles: [bundle] } = await build({
   stdin: {
     contents: `
       export { runTeardown, initialTeardownState, renderTemplate, ownsMarker, TeardownError } from './src/teardown.ts';
+      export { acceptCreate } from './src/policy.ts';
     `,
     resolveDir: new URL('..', import.meta.url).pathname,
   },
   bundle: true, format: 'esm', platform: 'node', write: false,
 });
-const { runTeardown, initialTeardownState, renderTemplate, ownsMarker, TeardownError } =
+const { runTeardown, initialTeardownState, renderTemplate, ownsMarker, TeardownError, acceptCreate } =
   await import(`data:text/javascript;base64,${Buffer.from(bundle.contents).toString('base64')}`);
 
 const serverId = '41';
@@ -153,7 +154,11 @@ test('forEach deletes only items carrying the lease marker', async () => {
   ]);
   const state = storage();
   const outcome = await runTeardown(pack, leaseId, serverId, state.get(), state.save, fixture.impl);
-  assert.deepEqual(outcome, { retryAfterMs: null });
+  // The item that carried the marker was deleted and recorded as proven; the one that did
+  // not is reported and left, and never stops the recipe.
+  // The captured server row never carried the lease marker: its delete went ahead on the
+  // ownership read's proof that it is this lease's server, and the lease is told so.
+  assert.deepEqual(outcome, { retryAfterMs: null, retained: ['disks:2'], owned: ['disks:1'] });
   assert.equal(fixture.calls.some((call) => call.method === 'DELETE' && call.path === '/v1/disks/2'), false);
   assert.deepEqual(state.get().skipped, ['2']);
   assert.ok(fixture.calls.some((call) => call.method === 'DELETE' && call.path === '/v1/disks/1'));
@@ -365,7 +370,10 @@ test('a mutating step with a missing lease marker is never executed', async () =
   const outcome = await runTeardown(
     guardedPack(), leaseId, serverId, initialTeardownState(), async () => {}, fixture.impl,
   );
-  assert.deepEqual(outcome, { retryAfterMs: null, halted: 'teardown_ownership_lost' });
+  assert.deepEqual(outcome, {
+    retryAfterMs: null,
+    halted: 'teardown_ownership_lost',
+  });
   assert.equal(fixture.calls.some((call) => call.method === 'DELETE'), false);
 });
 
@@ -375,6 +383,10 @@ test('a cascading dependency must be owned by the lease ledger', async () => {
     labels: { 'mcbp-lease': leaseId },
     public_net: { ipv4: { id: 77 } },
   };
+  // The record's own proof: a cascade is only ever PROVEN owned or left in place. The
+  // lease-marked server is deleted either way, because a dependency the relay cannot prove
+  // (here a Primary IP the ledger never recorded and the pack cannot adopt) is reported and
+  // retained, never a reason to keep the server this lease proved is its own alive.
   const route = (method, path) => {
     if (method === 'GET' && path === '/v1/servers/41') return Response.json({ server });
     if (method === 'DELETE' && path === '/v1/servers/41') return new Response(null, { status: 204 });
@@ -386,9 +398,11 @@ test('a cascading dependency must be owned by the lease ledger', async () => {
     await runTeardown(
       guardedPack(cascade), leaseId, serverId, initialTeardownState(), async () => {}, unowned.impl,
     ),
-    { retryAfterMs: null, halted: 'teardown_dependency_unowned' },
+    { retryAfterMs: null, retained: ['primary_ips:77'] },
   );
-  assert.equal(unowned.calls.some((call) => call.method === 'DELETE'), false);
+  // The server went; the address the relay never proved is the one thing left, named.
+  assert.ok(unowned.calls.some((call) => call.method === 'DELETE' && call.path === '/v1/servers/41'));
+  assert.equal(unowned.calls.some((call) => call.method === 'DELETE'), true);
 
   const owned = io(route, { owned: ['77'] });
   assert.deepEqual(
@@ -477,10 +491,75 @@ test('refuses to adopt a cascade dependency bound to another server', async () =
       async () => {},
       fixture.impl,
     ),
-    { retryAfterMs: null, halted: 'teardown_dependency_unowned' },
+    { retryAfterMs: null, retained: ['primary_ips:77'] },
   );
+  // Another server's address is never adopted, and never a reason to keep this one alive.
   assert.deepEqual([...fixture.owned], []);
+  assert.ok(fixture.calls.some((call) => call.method === 'DELETE' && call.path === '/v1/servers/41'));
+});
+
+test('a server nothing proved is never deleted on its marker alone', async () => {
+  // The one stop that stays: the live marker is the only thing that makes the server the
+  // lease's own, and it is not there. A lease id is not ownership.
+  const fixture = io((method) =>
+    method === 'GET'
+      ? Response.json({ server: { id: 41, labels: { 'mcbp-lease': 'l' + 'b'.repeat(31) } } })
+      : new Response(null, { status: 204 }),
+  );
+  assert.deepEqual(
+    await runTeardown(
+      guardedPack(), leaseId, serverId, initialTeardownState(), async () => {}, fixture.impl,
+    ),
+    { retryAfterMs: null, halted: 'teardown_ownership_lost' },
+  );
   assert.equal(fixture.calls.some((call) => call.method === 'DELETE'), false);
+});
+
+test('an absence proof that fails resets the recipe rather than throwing', async () => {
+  // The absence read may answer anything (a 5xx body that does not parse is a real case):
+  // the recipe resets to step one and the next alarm retries, and what it already proved
+  // or left in place is still reported.
+  const fixture = io((method, path) => {
+    if (method === 'GET' && path === '/v1/servers/41')
+      return Response.json({ server: { id: 41, labels: { 'mcbp-lease': leaseId } } });
+    if (method === 'DELETE' && path === '/v1/servers/41') return new Response(null, { status: 204 });
+    if (path === '/v1/gone/41') return new Response('<html>oops</html>', { status: 200 });
+    return new Response(null, { status: 404 });
+  });
+  await assert.rejects(
+    runTeardown(guardedPack(), leaseId, serverId, initialTeardownState(), async () => {}, fixture.impl),
+    (error) => error instanceof TeardownError && error.code === 'provider_delete_pending',
+  );
+});
+
+test('a server the lease proved before its teardown is deleted when the marker is gone', async () => {
+  // A create answer that was lost before the boot volume was tagged leaves a server whose
+  // create receipt named it but whose tag the provider never reports. The proof the ledger
+  // already holds is enough: the server is deleted, and the lease is told it was not found
+  // carrying the marker.
+  const calls = [];
+  let unowned = 0;
+  const route = (method, path) => {
+    if (method === 'GET' && path === '/v1/servers/41')
+      return Response.json({ server: { id: 41, labels: {} } });
+    if (method === 'DELETE' && path === '/v1/servers/41') return new Response(null, { status: 204 });
+    return new Response(null, { status: 404 });
+  };
+  const fixture = io(route);
+  fixture.impl.request = async (method, path, query, body) => {
+    calls.push(method + ' ' + path);
+    return route(method, path, query, body);
+  };
+  fixture.impl.serverProven = true;
+  fixture.impl.noteUnownedServer = () => {
+    unowned += 1;
+  };
+  assert.deepEqual(
+    await runTeardown(guardedPack(), leaseId, serverId, initialTeardownState(), async () => {}, fixture.impl),
+    { retryAfterMs: null, unownedServer: true },
+  );
+  assert.ok(calls.includes('DELETE /v1/servers/41'), calls.join('|'));
+  assert.equal(unowned, 1);
 });
 
 test('progress bound to another server or recipe restarts at step one', async () => {
@@ -550,4 +629,60 @@ test('forEach rejects a malformed captured identifier instead of deleting', asyn
     (error) => error instanceof TeardownError && error.code === 'teardown_capture_invalid',
   );
   assert.equal(fixture.calls.some((call) => call.method === 'DELETE'), false);
+});
+
+
+/**
+ * A network block that is not an object is REFUSED, never a crash: a `public_net` sent as a
+ * string, a number, a list or null is read on every create, and a throw there is a 500
+ * instead of the `create_guardrails` refusal the caller can act on.
+ */
+test('a non-object network block is refused, never thrown on', () => {
+  // The reader is exercised directly: the Acme create closes `/public_net` through
+  // `networkFields`, so its allow-list already refuses every value and would hide a reader
+  // that throws. The pack below points the network block at a free-form field, which is
+  // exactly the shape a real pack uses (`public_net: { ipv4, ipv6 }`): then the only thing
+  // that decides a string, a number, a list or a boolean is the block reader itself.
+  const pack = structuredClone(packs.acme);
+  pack.rules.networkField = '/metadata';
+  pack.rules.networkFields = ['/metadata/ipv4', '/metadata/ipv6'];
+  const limits = {
+    plans: ['118'],
+    regions: ['hel1'],
+    maxPersistent: 0,
+    maxLeased: 10,
+    createsPerHour: 30,
+    maxVolumes: 5,
+    maxVolumeGb: 500,
+    requiredLabel: 'managed-by=monovps',
+  };
+  const block = pack.rules.networkField;
+  const ownerKey = pack.rules.ownerKey;
+  assert.ok(ownerKey, 'the Acme pack states its owner marker key');
+  const body = {
+    name: 'mcbp-lease-' + 'a'.repeat(31),
+    flavor: '118',
+    zone: 'hel1',
+    image: 101,
+    ssh_keys: [12],
+    labels: {
+      'managed-by': 'monovps',
+      [ownerKey]: 'm' + 'a'.repeat(62),
+      'mcbp-lease': leaseId,
+    },
+  };
+  // The block is read on every create: a value that is not an object is a refusal, and the
+  // reader never throws on it (before item LOW it did: `record(...)!` on a string).
+  for (const value of ['nowhere', 7, { ipv4: 'yes' }, ['ipv4'], null, true]) {
+    let accepted;
+    assert.doesNotThrow(() => {
+      accepted = acceptCreate(pack, { ...body, [block]: value }, limits);
+    }, JSON.stringify(value));
+    assert.equal(accepted, false, JSON.stringify({ value, networkField: block }));
+  }
+  // An object whose members are declared booleans is read without a throw: whatever the
+  // pack's own allow-list then decides about this key, the reader never crashes on it.
+  assert.doesNotThrow(() =>
+    acceptCreate(pack, { ...body, [block]: { ipv4: true, ipv6: false } }, limits),
+  );
 });

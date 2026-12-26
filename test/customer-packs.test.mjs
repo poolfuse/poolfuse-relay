@@ -160,7 +160,7 @@ async function fixture(t, options = {}) {
         MAX_LEASED: '10',
         CREATES_PER_HOUR: '30',
         LEASE_MIN_TTL_SECONDS: '1',
-        LEASE_MAX_TTL_SECONDS: '604800',
+        LEASE_MAX_TTL_SECONDS: '2592000',
         REQUIRED_LABEL: 'managed-by=monovps',
         SENTINEL_ID: '91',
         CLOUD_API_TOKEN: 'provider-fixture',
@@ -866,7 +866,7 @@ test('answers definitively when the create budget cuts the list after a refusal'
     'SELECT createRejected, lastError FROM leases WHERE leaseId = ?',
     request.leaseId,
   );
-  assert.equal(row[0].createRejected, 1);
+  assert.equal(row[0].createRejected, 2);
   assert.equal(row[0].lastError, 'provider_rate_limited');
 });
 

@@ -352,6 +352,73 @@ test('a server action declares its own method and subpath', () => {
   );
 });
 
+test('the generic verb routes belong to the path and body styles alone', () => {
+  // `path`: `POST …/{id}/actions/{verb}` is the documented generic route, and only the
+  // declared verbs of that style are served (`reboot` exists on the acme fixture).
+  const path = pack((value) => {
+    value.rules.actionStyle = 'path';
+    value.policy.serverAction = [{ command: 'reboot', class: 'power' }];
+  });
+  assert.deepEqual(interpreter.rule(path, 'POST', '/v1/servers/41/actions/reboot'), {
+    kind: 'action',
+    server: '41',
+    action: 'reboot',
+  });
+  // `POST …/{id}/actions` is not a route of the `path` style (this fixture's pack, like
+  // Hostinger's, documents no action behind one), so it stays unrouted even though a plain
+  // subpath would also end there.
+  assert.equal(interpreter.rule(path, 'POST', '/v1/servers/41/actions'), null);
+  // `body`: the action is `POST …/{id}/actions` and the verb is the body's `type`, so a
+  // verb in the path is not that route.
+  const body = pack((value) => {
+    value.rules.actionStyle = 'body';
+    value.policy.serverAction = [{ command: 'reboot', class: 'power' }];
+  });
+  assert.deepEqual(interpreter.rule(body, 'POST', '/v1/servers/41/actions'), {
+    kind: 'action',
+    server: '41',
+    action: undefined,
+  });
+  assert.equal(interpreter.rule(body, 'POST', '/v1/servers/41/actions/reboot'), null);
+  // `direct-path` names every verb after the id (`POST …/{id}/reboot`), and `none` calls its
+  // list `serverAction` for the action guard alone (no create follows it), so neither serves
+  // the generic `/actions/…` shape. A verb a pack declares with its own method and subpath is
+  // every style's route.
+  for (const actionStyle of ['direct-path', 'none']) {
+    const named = pack((value) => {
+      value.rules.actionStyle = actionStyle;
+      value.policy.serverAction = [{ command: 'reboot', class: 'power' }];
+    });
+    // A `direct-path` pack would read `/actions` as a verb of its own; never the generic
+    // route that names `reboot`.
+    assert.notEqual(
+      interpreter.rule(named, 'POST', '/v1/servers/41/actions/reboot')?.action,
+      'reboot',
+      actionStyle,
+    );
+    const subpath = pack((value) => {
+      value.rules.actionStyle = actionStyle;
+      value.policy.serverAction = [{ command: 'reboot', class: 'power', method: 'PUT', subpath: '/reboots' }];
+    });
+    assert.deepEqual(interpreter.rule(subpath, 'PUT', '/v1/servers/41/reboots'), {
+      kind: 'action',
+      server: '41',
+      action: 'reboot',
+    });
+  }
+  // `direct-path` routes the verb that follows the id, and the guard's own action map
+  // (`acceptAction`) is what refuses an undeclared command.
+  const direct = pack((value) => {
+    value.rules.actionStyle = 'direct-path';
+    value.policy.serverAction = [{ command: 'reboot', class: 'power' }];
+  });
+  assert.deepEqual(interpreter.rule(direct, 'POST', '/v1/servers/41/reboot'), {
+    kind: 'action',
+    server: '41',
+    action: 'reboot',
+  });
+});
+
 /* -------------------------------------------------------------------------- */
 /* Empty HMAC part and query value/name renderings.                            */
 /* -------------------------------------------------------------------------- */
@@ -643,13 +710,15 @@ test('forEach reads object values and skips its bookkeeping keys', async () => {
     }
     return new Response(null, { status: 404 });
   });
-  assert.deepEqual(await teardown(value, io), { retryAfterMs: null });
+  // The three captured disks carried the lease's own tag, so they were proven the lease's
+  // own and recorded (a later attempt never re-reads a proof it already made).
+  assert.deepEqual(await teardown(value, io), { retryAfterMs: null, owned: ['disks:5', 'disks:6'] });
   const removed = io.calls.filter((call) => call.method === 'DELETE').map((call) => call.path);
   assert.deepEqual(removed, ['/v1/disks/5', '/v1/disks/6']);
   assert.equal(io.calls.some((call) => call.path.includes('slice_')), false);
 });
 
-test('a teardown guard halts on an unowned dependency and skips it for a local reap', async () => {
+test('a teardown guard leaves an unowned dependency in place and deletes the proven server', async () => {
   const recipe = {
     ownership: { pathTemplate: '/v1/servers/{id}', pointer: '/server/labels', kind: 'labels', key: 'mcbp-lease' },
     guards: [
@@ -665,8 +734,10 @@ test('a teardown guard halts on an unowned dependency and skips it for a local r
   };
   let gone = false;
   const route = (method, path) => {
+    // The collection row states the volume's own `id` beside the server it names: the lease
+    // reports what stayed by that id, never by the server's.
     if (path === '/v1/regions/hel1/volumes?zone=hel1')
-      return Response.json({ volumes: [{ server: '41' }] });
+      return Response.json({ volumes: [{ id: 41, server: '41' }] });
     if (method === 'DELETE') {
       gone = true;
       return new Response(null, { status: 204 });
@@ -674,19 +745,25 @@ test('a teardown guard halts on an unowned dependency and skips it for a local r
     if (gone) return new Response(null, { status: 404 });
     return Response.json({ server: { labels: { 'mcbp-lease': leaseId } } });
   };
+  // A volume the ledger cannot prove it created is REPORTED and left where it is; the
+  // server, which the ownership read proved this lease's own, is still deleted.
   const strict = teardownIO(route, { region: 'hel1' });
   assert.deepEqual(await teardown(teardownPack(recipe), strict), {
     retryAfterMs: null,
-    halted: 'teardown_dependency_unowned',
+    retained: ['volumes:41'],
   });
-  assert.equal(strict.calls.some((call) => call.method === 'DELETE'), false);
+  assert.equal(strict.calls.some((call) => call.method === 'DELETE'), true);
 
+  gone = false;
   const owned = teardownIO(route, { region: 'hel1', owned: ['volumes:41'] });
   assert.deepEqual(await teardown(teardownPack(recipe), owned), { retryAfterMs: null });
 
   gone = false;
   const local = teardownIO(route, { region: 'hel1', skipUnowned: true });
-  assert.deepEqual(await teardown(teardownPack(recipe), local), { retryAfterMs: null });
+  assert.deepEqual(await teardown(teardownPack(recipe), local), {
+    retryAfterMs: null,
+    retained: ['volumes:41'],
+  });
   assert.deepEqual(local.skipped, ['volumes:41']);
   assert.equal(local.calls.some((call) => call.method === 'DELETE'), true);
 });

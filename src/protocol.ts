@@ -1,10 +1,10 @@
-export const version = '2.4.0';
+export const version = '2.5.0';
 /** The signed-request/`configHash` protocol revision. Independent of the release version. */
 export const protocolVersion = '2';
 export const windowMs = 60_000;
 export const maxBody = 128 * 1024;
-/** Seven days: the maximum lease TTL the API, dashboards and relay accept. */
-export const maxLeaseTtlSeconds = 7 * 24 * 60 * 60;
+/** Thirty days: the maximum lease TTL the API, dashboards and relay accept. */
+export const maxLeaseTtlSeconds = 30 * 24 * 60 * 60;
 export const defaultLeaseMinTtlSeconds = 300;
 /** `PROVIDER` is a validated slug, not a closed enum: a pack names its provider. */
 export const providerSlug = /^[a-z0-9-]{1,32}$/;

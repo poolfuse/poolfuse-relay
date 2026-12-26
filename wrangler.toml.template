@@ -49,7 +49,7 @@ ALLOW_CONSOLE = "false"
 MAX_VOLUMES = "5"
 MAX_VOLUME_GB = "500"
 LEASE_MIN_TTL_SECONDS = "300"
-LEASE_MAX_TTL_SECONDS = "604800"
+LEASE_MAX_TTL_SECONDS = "2592000"
 # The daily Durable Object SQLite row-write ceiling used by the 80% admission
 # breaker. 100000 is the Workers Free limit; Workers Paid users raise it to their
 # plan's ceiling (for example 5000000). The breaker cannot be disabled: 0, "off",

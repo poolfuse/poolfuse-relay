@@ -113,7 +113,8 @@ values into the Cloudflare dashboard or use the checked-in
    If your pack declares an organization-scoped account lookup (its project list),
    set `ACCOUNT_ORGANIZATION` to your own organization id. It is the only value the
    pack's `{organization}` placeholder is filled from, it is never logged, and a
-   missing or malformed value refuses that lookup rather than guessing.
+   missing or malformed value refuses that lookup rather than guessing. The
+   Scaleway pack 1.2.0 needs it.
 4. Supply the provider credentials and the PoolFuse public key as
    `POOLFUSE_PUBLIC_KEY`. Set `POOLFUSE_CONNECTION_ID` to the connection ID
    displayed in PoolFuse. The legacy `MONOVPS_PUBLIC_KEY` and
@@ -433,6 +434,24 @@ whose boot disk is larger than the default is refused for the same reason. Set
 `MAX_VOLUME_GB` to the largest volume or boot disk you actually use before
 upgrading.
 
+### Account identity (Relay 2.5.0)
+
+PoolFuse connects some clouds only through an account identity that the pack
+declares: Relay 2.5.0 with the Scaleway or Civo pack 1.2.0. The relay reads the
+declared collection from the cloud and answers `GET /v1/relay/account` with the
+account id, and the organization id where the pack names one. It returns nothing
+else from the account, and refuses when the cloud states no identity or two
+different ones. To update: deploy Relay 2.5.0, replace the pack with the one from
+the setup screen, set `ACCOUNT_ORGANIZATION` for Scaleway, then validate the
+connection again.
+
+**The pack you already run keeps working.** A pack version that a released relay
+published is never changed, and PoolFuse only offers a new pack to a relay whose
+release can read it: the setup screen names the relay version to install first
+(`minimumRelayVersion`) and the login shows "Update the relay to 2.5.0" instead of
+"Update available" while a relay is older. Nothing about a running lease changes
+until you upgrade the relay and apply the pack yourself.
+
 ## Check lease readiness
 
 Lease-only is the default deployment: a lease-only Worker allows signed leases,
@@ -501,7 +520,7 @@ connection before resuming management.
 The relay supports the servers and volumes its installed signed pack describes; the
 pack is what names the provider and its API, so this README does not enumerate
 providers. Choose any plan and region listed in `ALLOWED_PLANS` and `ALLOWED_REGIONS`.
-PoolFuse accepts leases from 300 seconds to 604800 seconds (5 minutes to 7 days).
+PoolFuse accepts leases from 300 seconds to 2592000 seconds (5 minutes to 30 days).
 The relay defaults to the same range and advertises the effective maximum in the
 `x-monovps-lease-max-ttl-seconds` response header and in the lease health response. Set `LEASE_MIN_TTL_SECONDS` and
 `LEASE_MAX_TTL_SECONDS` to narrow the range for your relay.

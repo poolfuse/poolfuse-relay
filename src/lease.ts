@@ -3,19 +3,22 @@ import {
   guardrails,
   hasLabel,
   leaseMarkerKey,
-  leaseServerName,
+  extractLeaseIdFromName,
+  matchesLeaseName,
   markerLabels,
   nativeServerId,
   priceCeiling,
   record,
   regionPlaceholder,
   planForAllowList,
+  publicPlan,
   serverPath,
   stampRelayMarker,
   stripConsoleFields,
   tagList,
   consoleAllowed,
   createPath,
+  placementSearch,
 } from './policy';
 import { PageWalkCapped, PageWalkIncomplete, walkPages } from './pagination';
 import { envelope, pointer } from './pointer';
@@ -32,11 +35,14 @@ import {
 } from './protocol';
 import type { PackStore } from './pack';
 import { packHash } from './pack';
+import { classifiedCreateFailure, isClassifiedRefusal, type ClassifiedRefusal } from './refusal';
 import { createsInWindow, recordCreate, serverSlots } from './caps';
 import { systemClock, type Clock, type RelayStorage } from './storage';
 import {
   TeardownError,
+  guardKind,
   initialTeardownState,
+  matchesTypedCode,
   recipeVersion,
   runTeardown,
   type TeardownState,
@@ -54,6 +60,19 @@ const recoveryMs = retryMs[0]!;
 const overdueMs = 300_000;
 const retentionMs = 30 * 24 * 60 * 60 * 1000;
 const definitiveRejections = [400, 401, 403, 404, 422];
+/**
+ * Refusals of a step that runs after the server exists. A `404` is left out: right after a
+ * create it can mean the server is not yet readable.
+ */
+const postCreateRejections = [400, 401, 403, 422];
+/**
+ * `createRejected` of a lease whose create the provider refused. Only a refusal the
+ * provider explained in a readable body can ever be reported as proven absent. Relay 2.4.0
+ * stored every definitive refusal as `1`, whatever its body, so `1` stays the unreadable
+ * value and a row from before the upgrade can never be certified.
+ */
+const refusedUnreadably = 1;
+const refusedReadably = 2;
 
 type Json = NonNullable<ReturnType<typeof record>>;
 /** One ordered placement the lease may try, recorded as the provider answered it. */
@@ -80,6 +99,8 @@ export type EmergencyReapResult = {
   error?: string;
   /** Cascade dependencies the reap deliberately left alone (`kind:id`). */
   skipped?: string[];
+  /** The server was deleted although no read proved it carries this lease's marker. */
+  unprovenServer?: true;
 };
 /** How long one local emergency reap may wait for provider deletion to settle. */
 export const emergencyReapBudgetMs = 20_000;
@@ -89,6 +110,11 @@ const retryableReapCodes = new Set([
   'provider_delete_pending',
   'teardown_wait_timeout',
   'provider_unavailable',
+  'provider_delete_timeout',
+  'provider_delete_rate_limited',
+  'provider_delete_provider_capacity',
+  'rate_limited',
+  'timeout',
 ]);
 type LeaseRow = {
   leaseId: string;
@@ -116,6 +142,16 @@ type LeaseRow = {
   publicAddress: string | null;
   /** The request key of the last applied deadline move, for idempotent replay. */
   lastExtendRequestId: string | null;
+  /**
+   * `1` when the server's create (or an earlier teardown of this lease) proved this lease's
+   * server is its own; NULL on a row a relay before 2.5.0 wrote and on a server the marker
+   * search adopted, and `0` when a teardown proved the marker is not there.
+   */
+  serverProven: number | null;
+  /** Dependencies a teardown proved are the lease's own (`kind:id`), as a JSON array. */
+  teardownOwned: string | null;
+  /** Items a teardown deliberately left in place (`kind:id`), as a JSON array. */
+  teardownRetained: string | null;
   dueAt: number;
 };
 
@@ -144,6 +180,8 @@ type LeaseEnv = {
   MAX_VOLUME_GB?: string;
   REQUIRED_LABEL: string;
   LEASE_ONLY?: string;
+  /** The operator's own organization: the only value a pack's `{organization}` is filled from. */
+  ACCOUNT_ORGANIZATION?: string;
 };
 /**
  * What the relay's create guard returned: the caps it applied plus the create units this
@@ -225,12 +263,6 @@ export function markerCollection(pack: PolicyPack, region: string | null): URL |
   if (url === null) return null;
   // The region parameter (if the pack declares one) already travelled with the path.
   return url;
-}
-
-/** The region the create actually used: the chosen attempt, else the last one sent. */
-function attemptRegion(attempts: PlacementAttempt[], candidateIndex: number): string | null {
-  const chosen = attempts.find((attempt) => attempt.index === candidateIndex);
-  return chosen?.region ?? attempts.at(-1)?.region ?? null;
 }
 
 /** Whether a create receipt already names, marks and labels the lease's own server. */
@@ -530,8 +562,51 @@ function createCollectionItems(
   return items;
 }
 
+/** How many steps the pack runs on a created server before the lease is finished. */
+function postCreateSteps(pack: PolicyPack) {
+  return pack.lease.postCreate?.length ?? 0;
+}
+
 function json(body: object, status = 200) {
   return Response.json(body, { status, headers: { 'cache-control': 'no-store' } });
+}
+
+/**
+ * The stored `kind:id` items of a lease, as a JSON array. A row a relay before 2.5.0 wrote
+ * has no value at all, and a torn value reads as nothing: the lease still answers, and a
+ * teardown simply has less to go on than the same row written by this version.
+ */
+function storedItems(value: string | null | undefined) {
+  if (typeof value !== 'string' || value === '') return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed)
+      ? parsed.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The shape of every placement id this ledger accepts (a project, a network). */
+const placementId = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+/**
+ * The one row a placement read names as the account's default: exactly one row matching the
+ * pack's own field and value, or — for a list the pack names no match field on, an account
+ * that holds exactly one such row — that one row. Never a guess between several.
+ */
+function exactDefault(
+  rows: unknown,
+  matchField?: string,
+  matchEquals?: string | number | boolean,
+): unknown {
+  if (!Array.isArray(rows)) return undefined;
+  const matching =
+    matchField === undefined || matchEquals === undefined
+      ? rows
+      : rows.filter((row) => pointer(row, matchField) === matchEquals);
+  return matching.length === 1 ? matching[0] : undefined;
 }
 
 function leaseJson(provider: string, row: LeaseRow, now: number) {
@@ -546,10 +621,17 @@ function leaseJson(provider: string, row: LeaseRow, now: number) {
     publicAddress,
     // The replay key is the relay's own bookkeeping: it is never part of the lease's shape.
     lastExtendRequestId: _lastExtendRequestId,
+    // The teardown's own bookkeeping: proof and progress, never part of the lease's shape.
+    serverProven: _serverProven,
+    teardownOwned: _teardownOwned,
+    teardownRetained,
     ...lease
   } = row;
   return {
     ...lease,
+    // What a finished teardown deliberately left in place, by `kind:id`: the final state
+    // names what stayed, so a customer reading a deleted lease knows what is still theirs.
+    retained: storedItems(teardownRetained),
     provider: row.provider ?? provider,
     reserve: JSON.parse(reserve) as Reserve,
     // The column is TEXT; the wire shape is the parsed receipt, never the raw string.
@@ -570,10 +652,11 @@ function readReserve(input: unknown): Reserve | null {
 export function hasLeaseMarker(pack: PolicyPack, server: Json, leaseId?: string) {
   if (pack.lease.marker === 'name') {
     // A single string field (the name, or a dedicated label field some providers have)
-    // carries the lease identity: a lease owns the one row whose value is its name.
+    // carries the lease identity: a lease owns the one row whose safe name matches it
+    // (`mcbp-lease-<id>` or `mcbp-<ownerDigest12>-<leaseId>`).
     const value = pointer(server, pack.rules.markerPath);
     if (typeof value !== 'string') return false;
-    return leaseId === undefined ? value.startsWith('mcbp-lease-') : value === leaseServerName(leaseId);
+    return matchesLeaseName(value, leaseId);
   }
   if (pack.lease.marker !== 'tags') {
     const labels = markerLabels(pack, server);
@@ -599,12 +682,13 @@ export function hasLeaseMarker(pack: PolicyPack, server: Json, leaseId?: string)
  */
 export function leaseMarkerValue(pack: PolicyPack, server: Json): string | null {
   if (pack.lease.marker === 'name') {
-    // The server name carries the lease identity (`mcbp-lease-<id without l>`), so an
-    // unrecorded name-marker server is still discovered and reported by the sweep.
+    // The server name carries the lease identity (`mcbp-lease-<id>` or
+    // `mcbp-<ownerDigest12>-<leaseId>`), so an unrecorded name-marker server is still
+    // discovered and reported by the sweep.
     const value = pointer(server, pack.rules.markerPath);
-    if (typeof value !== 'string' || !value.startsWith('mcbp-lease-')) return null;
-    const id = 'l' + value.slice('mcbp-lease-'.length);
-    return leaseIdPattern.test(id) ? id : null;
+    if (typeof value !== 'string') return null;
+    const id = extractLeaseIdFromName(value);
+    return id !== null && leaseIdPattern.test(id) ? id : null;
   }
   if (pack.lease.marker !== 'tags') {
     const labels = markerLabels(pack, server);
@@ -619,33 +703,42 @@ export function leaseMarkerValue(pack: PolicyPack, server: Json): string | null 
   return values.length === 1 ? values[0]! : null;
 }
 
+/** What following an asynchronous create settled: a server, a refusal, or neither yet. */
+type Followed = Awaited<ReturnType<LeaseLedger['followCreate']>>;
+
 /**
- * The definitive create refusals a pack may classify. Each one proves the provider
- * created nothing, so the control plane may try its next approved placement.
+ * A settled operation that named no class the pack declares still proves the create did not
+ * become a server: it is ready with no row, and the caller keeps the id in the ledger only
+ * to prove absence - never a receipt. When no class matched, the refusal is `null` and the
+ * caller keeps the lease `creating` (`create_outcome_unknown`) for the reaper.
  */
-const classifiedRefusals = ['provider_capacity', 'provider_quota'] as const;
-type ClassifiedRefusal = (typeof classifiedRefusals)[number];
+function refusedFollowUp(id: string | null, refusal: ClassifiedRefusal | null): Followed {
+  return { id, server: null, ready: true, pending: false, refusal };
+}
 
 function stringOrNull(value: unknown) {
   return typeof value === 'string' ? value : typeof value === 'number' ? String(value) : null;
 }
 
-function isClassifiedRefusal(value: string | null): value is ClassifiedRefusal {
-  return value !== null && (classifiedRefusals as readonly string[]).includes(value);
-}
-
-/** Match a definitive create refusal against the pack's declarative mapping. */
-export function classifiedCreateFailure(
+/**
+ * The class a SETTLED create operation states, or null when the pack declares none or this
+ * answer states none. A provider that answers a create with an operation reports the refusal
+ * on the operation, not in the answer's status, so the operation's own machine code meets the
+ * pack's `lease.operationErrors` rows. The operation has settled, so the code alone decides;
+ * a synchronous answer is a different question (a synchronous `5xx` may still have created
+ * something). An error without a declared code keeps the lease `creating` for the reaper.
+ */
+export function classifyOperationRefusal(
   pack: PolicyPack,
-  status: number,
-  body: unknown,
+  operation: unknown,
 ): ClassifiedRefusal | null {
-  for (const rule of pack.rules.createErrors ?? []) {
-    if (rule.status !== status) continue;
-    const code = pointer(body, rule.codePath);
-    if (typeof code === 'string' && rule.values.includes(code)) return rule.as;
-  }
-  return null;
+  const config = pack.lease.createFollowUp;
+  if (config?.operationErrorPointer === undefined || config.operationErrorCodePointer === undefined)
+    return null;
+  if (record(pointer(operation, config.operationErrorPointer)) === null) return null;
+  const code = pointer(operation, config.operationErrorCodePointer);
+  if (typeof code !== 'string') return null;
+  return pack.lease.operationErrors?.find((row) => row.values.includes(code))?.as ?? null;
 }
 
 class ProviderError extends Error {
@@ -831,7 +924,22 @@ export class LeaseLedger {
 
   async create(
     body: Json,
-    prepare: (create: Json, leaseId: string) => Promise<PreparedLease | Response | null>,
+    prepare: (
+      create: Json,
+      leaseId: string,
+      /** The catalog row `planRowFor` read for this exact placement, or null. */
+      planRow: Record<string, unknown> | null,
+      /** The relay's own placement values a create may have to pin (see `resolved`). */
+      resolved: Record<string, string | null | undefined>,
+    ) => Promise<PreparedLease | Response | null>,
+    /**
+     * The catalog row a placement's native plan id resolves to, for a pack that names the
+     * plan by an id its catalog does not publish (`planValueIdField`). Null for every other
+     * pack. Failure to read it is a refusal, never a create with an unverified plan.
+     */
+    planRowFor: (
+      placement: Json,
+    ) => Promise<Record<string, unknown> | null | false>,
     reclaimSlots: (limits: Guardrails) => Promise<void>,
     /**
      * The relay's admission gate for a brand-new lease (the daily row-write breaker). It
@@ -841,6 +949,20 @@ export class LeaseLedger {
     admitNew?: () => Promise<Response | null>,
   ) {
     const { leaseId, requestId, keyLineage, ttlSeconds } = body;
+    // The placement the control plane determined from this account before it composed the
+    // create: the project a lease is scoped to and the region's default network. A create
+    // that pins either field must carry exactly these, so they are read as opaque strings
+    // (bounded like every other identifier this ledger accepts) and passed to admission.
+    const placementValue = (value: unknown) =>
+      typeof value === 'string' && value.length > 0 && value.length <= 128 ? value : undefined;
+    const resolved: Record<string, string | null | undefined> = {
+      'lease.project': placementValue(body.project),
+      'lease.network': placementValue(body.defaultNetworkId),
+      // A lease states the placement default it already read; the relay does not repeat
+      // that provider read, so a pack that pins it names the lease units.
+      'account.project': placementValue(body.project),
+      'account.network': placementValue(body.defaultNetworkId),
+    };
     if (
       typeof leaseId !== 'string' ||
       !leaseIdPattern.test(leaseId) ||
@@ -923,11 +1045,31 @@ export class LeaseLedger {
       : (placements
           .map((placement) => pointer(placement, cloudInit))
           .find((value): value is string => typeof value === 'string') ?? '');
+    // Every placement's catalog row (a pack that resolves its plan through a catalog read)
+    // is read once, before any provider work; a placement the catalog cannot resolve
+    // refuses the whole request: the plan an operator allowed is the one that is placed.
+    // The read happens before a slot, an attempt or a provider create exists, so a refusal
+    // leaves nothing behind.
+    const planRows = new Map<Json, Record<string, unknown> | null>();
+    if (pack.rules.planValueIdField !== undefined) {
+      for (const placement of placements) {
+        // A read that throws (an unreadable catalog) is a refusal, never an unverified create.
+        const read = await planRowFor(placement).catch(() => false as const);
+        if (read === false) return reject(403, 'plan_unavailable');
+        planRows.set(placement, read);
+      }
+    }
     // Two placements are the same placement when they name the same plan, as the plan
-    // itself: a pack whose wire carries a composed plan path compares the bare plan.
+    // itself: a pack whose wire carries a composed plan path compares the bare plan, and
+    // one whose wire carries a native id compares the public plan its catalog row spells.
     const placementPlan = (placement: Json) => {
       const plan = stringOrNull(pointer(placement, pack.lease.planField));
-      return plan === null ? null : planForAllowList(pack.rules, plan);
+      if (plan === null) return null;
+      const resolved =
+        pack.rules.planValueIdField === undefined
+          ? undefined
+          : publicPlan(pack.rules, placement, planRows.get(placement) ?? null);
+      return planForAllowList(pack.rules, plan, resolved);
     };
     const placementKey = (placement: Json) =>
       [
@@ -954,6 +1096,14 @@ export class LeaseLedger {
       )
     )
       return reject(403, 'create_guardrails');
+    // A placement the pack PINS is never taken from the lease: the relay reads the account's
+    // own object with its own credential (the project it is scoped to, the region's default
+    // network), before any slot, attempt or provider write exists. A read that fails, names
+    // no exact row, or disagrees with the value the lease states refuses the whole request:
+    // a lease naming another project or network never reaches the provider.
+    const relayPlacement = await this.readPlacement(pack, placements, body);
+    if (relayPlacement === false) return reject(403, 'placement_unverified');
+    Object.assign(resolved, relayPlacement);
     // Bind the provider row to this exact relay before it exists. Several relays can share
     // one provider account, so the lease marker alone must never authorize the emergency
     // sweep; a customer-supplied identity of another value fails the create closed. Every
@@ -968,7 +1118,14 @@ export class LeaseLedger {
     let limits: Guardrails | null = null;
     let creates = 0;
     for (const placement of placements) {
-      const prepared = await prepare(placement, leaseId);
+      // The placement's catalog row was read once above (before the slot, the attempt and any
+      // provider create); `prepare` admits that same row, never a second read of it.
+      // The placement the relay read reaches the create's admission as its own facts, so a
+      // project or network is never the caller's body; a pack that pins nothing passes none.
+      const prepared = await prepare(placement, leaseId, planRows.get(placement) ?? null, {
+        ...resolved,
+        ...relayPlacement,
+      });
       if (!prepared) return reject(403, 'create_guardrails');
       // A cap on a create device is a refusal of its own; return it unchanged.
       if (prepared instanceof Response) return prepared;
@@ -1022,9 +1179,12 @@ export class LeaseLedger {
     let rejection = 0;
     let classifiedRejection: string | null = null;
     let ambiguous = false;
+    let unreadable = false;
     let rateLimited = false;
     let candidateIndex = 0;
     const attempts: PlacementAttempt[] = [];
+    // The attempt that decided the last placement, carried to the conclusion below.
+    let lastAttempt: PlacementAttempt | null = null;
     const root = pack.lease.createRoot;
     for (const [index, placement] of placements.entries()) {
       const attempt: PlacementAttempt = {
@@ -1049,6 +1209,7 @@ export class LeaseLedger {
         // caller settles the lease instead of waiting for a reaper that will find nothing.
         attempt.at = attemptAt;
         attempts.push(attempt);
+        lastAttempt = attempt;
         rateLimited = true;
         break;
       }
@@ -1069,28 +1230,94 @@ export class LeaseLedger {
         attempt.at = this.clock.now();
         candidateIndex = index;
         attempts.push(attempt);
+        lastAttempt = attempt;
         ambiguous = true;
         break;
       }
       if (response.ok) {
         native = record(await response.json());
-        attempt.outcome = 'created';
         attempt.at = this.clock.now();
         candidateIndex = index;
+        // A provider that answers an operation settles the create there, so a refusal it
+        // states is this attempt's outcome, exactly as a synchronous `4xx` is: nothing was
+        // created, and the next approved placement runs (spending its own create unit)
+        // instead of the relay reading back a server the operation proves never existed.
+        // A follow-up that throws leaves the id it recorded in the ledger and keeps the
+        // lease `creating`, so the reaper owns the server instead of a receipt that never
+        // settled; the refusal a settled operation states is read here, not by the receipt.
+        // A create that already answered a complete receipt (a pack with no follow-up) is
+        // final here; otherwise the provider's acknowledgement is followed to its server.
+        const own = native === null ? null : record(pointer(native, pack.receipt.root));
+        const follows =
+          native !== null &&
+          (pack.lease.createFollowUp !== undefined ||
+            pack.lease.pollCreateTask !== undefined ||
+            own === null ||
+            !completeReceipt(pack, own, name, leaseId, limits));
+        const followed = follows
+          ? await this.followCreate(pack, leaseId, name, native!, attempt.region)
+          : null;
+        if (followed !== null && followed.refusal !== null) {
+          rejection = 1;
+          classifiedRejection = followed.refusal;
+          // The operation answered, so its body was readable: unlike an unreadable
+          // synchronous refusal, this one can still be certified absent.
+          unreadable = false;
+          native = null;
+          // The name was recorded before the operation settled, so the id is given back:
+          // a refused create owns no server. The absence proof still reads the zone and
+          // the exact name, so a server that does exist is never certified absent.
+          this.releaseServer(leaseId, name);
+          attempt.outcome =
+            followed.refusal === 'provider_capacity'
+              ? 'capacity'
+              : followed.refusal === 'provider_quota'
+                ? 'quota'
+                : 'rejected';
+          attempts.push(attempt);
+          lastAttempt = attempt;
+          // The ledger names this attempt: it reached the provider and it decided.
+          candidateIndex = index;
+          if (index + 1 < placements.length) {
+            // Another placement may take the create instead; its index (or the one of a
+            // placement that refused it too) replaces this one.
+            continue;
+          }
+          return this.finishCreated(pack, leaseId, name, limits, userData, {
+            native,
+            attempt,
+            followed,
+            attempts,
+            unsettled: false,
+            candidateIndex: index,
+          }, { rejection, classifiedRejection, ambiguous, unreadable, rateLimited });
+        }
+        attempt.outcome = 'created';
         attempts.push(attempt);
-        break;
+        lastAttempt = attempt;
+        candidateIndex = index;
+        return this.finishCreated(pack, leaseId, name, limits, userData, {
+          native,
+          attempt,
+          followed,
+          attempts,
+          unsettled: followed !== null && followed.refusal === null && followed.ready,
+          candidateIndex: index,
+        }, { rejection, classifiedRejection, ambiguous, unreadable, rateLimited });
       }
       // Read the native error before cancelling the body so the pack can classify
       // capacity/quota without a provider literal in this interpreter.
       const definitive = definitiveRejections.includes(response.status);
       const failure = definitive ? await response.clone().json<Json>().catch(() => null) : null;
       await response.body?.cancel();
+      if (definitive && record(failure) === null) unreadable = true;
       if (!definitive) {
         // Timeouts, 5xx and anything unanswered may have created a server: stop here and
         // let the reaper prove absence or adopt the object.
         attempt.at = this.clock.now();
         candidateIndex = index;
         attempts.push(attempt);
+        lastAttempt = attempt;
         ambiguous = true;
         break;
       }
@@ -1105,50 +1332,91 @@ export class LeaseLedger {
             : 'rejected';
       attempt.at = this.clock.now();
       attempts.push(attempt);
+      lastAttempt = attempt;
       // Only a definitive refusal permits the next approved placement: the provider
       // created nothing. Any other answer stops the list.
       if (classified === null) break;
       if (index + 1 < placements.length) continue;
       break;
     }
-    if (attempts.length) {
-      this.sql.exec(
-        'UPDATE leases SET candidateIndex = ?, attempts = ? WHERE leaseId = ?',
-        candidateIndex,
-        JSON.stringify(attempts),
-        leaseId,
-      );
-    }
-    let server = record(pointer(native, pack.receipt.root));
-    let id = nativeServerId(pack, server);
-    // An asynchronous create acknowledges with an id (or an operation) and no row; the
-    // follow-up waits for the server, records its id so the reaper owns it, and reads the
-    // server back so every receipt check below runs against the provider's own row.
-    const followUp = pack.lease.createFollowUp;
-    const region = attemptRegion(attempts, candidateIndex);
+    // Every placement stopped: a synchronous refusal with no approved placement left, a
+    // rate-limited tail, or an unanswered attempt nothing can adopt.
+    return this.finishCreated(
+      pack,
+      leaseId,
+      name,
+      limits,
+      userData,
+      { native, attempt: lastAttempt!, followed: null, attempts, unsettled: false, candidateIndex },
+      { rejection, classifiedRejection, ambiguous, unreadable, rateLimited },
+    );
+  }
+
+  /**
+   * The part of a create that runs once the provider acknowledged it and its operation, if
+   * any, settled without refusing: own the server, run the pack's post-create steps and
+   * report the lease. A settled operation refusal never reaches here; it is the attempt's
+   * outcome inside the placement loop.
+   */
+  private async finishCreated(
+    pack: PolicyPack,
+    leaseId: string,
+    name: string,
+    limits: Guardrails,
+    userData: string,
+    // What the loop recorded: the provider's answer, the attempt and every attempt so far.
+    created: {
+      native: Json | null;
+      attempt: PlacementAttempt;
+      followed: Followed | null;
+      attempts: PlacementAttempt[];
+      // A settled operation that named no class keeps its id out of the receipt and the
+      // lease `creating`, so the reaper proves the absence.
+      unsettled: boolean;
+      // The attempt the ledger names: the one a create came from, or the last one sent.
+      candidateIndex: number;
+    },
+    // What the loop recorded before it stopped.
+    answered: {
+      rejection: number;
+      classifiedRejection: string | null;
+      ambiguous: boolean;
+      unreadable: boolean;
+      rateLimited: boolean;
+    },
+  ): Promise<Response> {
+    const { native, attempt, followed, attempts, unsettled } = created;
+    const candidateIndex = created.candidateIndex;
+    this.sql.exec(
+      'UPDATE leases SET candidateIndex = ?, attempts = ? WHERE leaseId = ?',
+      candidateIndex,
+      JSON.stringify(attempts),
+      leaseId,
+    );
+    let { rejection, classifiedRejection, ambiguous, unreadable, rateLimited } = answered;
     let outcomeUnknown = false;
-    let followed: Awaited<ReturnType<LeaseLedger['followCreate']>> | null = null;
+    // The row the follow-up read back. Without a follow-up, the provider's own answer is the
+    // row, read at the pack's receipt root. A follow-up that settled nothing readable names
+    // no server, whatever the acknowledgement carried.
+    const ownRow = native === null ? null : record(pointer(native, pack.receipt.root));
+    const server: Json | null = followed === null ? ownRow : followed.server;
+    // So is the id: a settled operation that states no class the pack declares keeps its id
+    // only in the ledger, for the reaper's absence proof, never a receipt.
+    const id = unsettled ? null : (followed?.id ?? nativeServerId(pack, server));
     if (
-      native &&
-      id &&
-      server &&
-      (!completeReceipt(pack, server, name, leaseId, limits) || followUp !== undefined)
-    ) {
-      followed = await this.followCreate(pack, leaseId, name, native, id, region);
-      if (followed.id !== null) id = followed.id;
-      if (followed.server !== null) server = followed.server;
-      else if (followed.ready) id = null;
-    }
-    if (
-      native &&
-      id &&
-      server &&
+      native !== null &&
+      id !== null &&
+      server !== null &&
       pointer(server, pack.receipt.name) === name &&
       hasLeaseMarker(pack, server, leaseId) &&
       hasLabel(pack, server, limits)
     ) {
       this.retainAddresses(server, pack);
-      this.setServer(leaseId, name, id, 'active');
+      // `active` is the durable record that the lease is finished. With post-create steps it
+      // is written only after the last one, so a crash at any earlier point leaves a
+      // `creating` row, which recovery tears down instead of adopting.
+      const configures = postCreateSteps(pack) > 0;
+      this.setServer(leaseId, name, id, configures ? 'creating' : 'active');
       // The ledger keeps the address this lease was accepted with, so a later detail read
       // reports the same reachable lease even after its server row is pruned.
       const acceptedAt = pointer(server, pack.rules.ipv4Field ?? '');
@@ -1156,14 +1424,36 @@ export class LeaseLedger {
         this.sql.exec('UPDATE leases SET publicAddress = ? WHERE leaseId = ?', acceptedAt, leaseId);
       // The server is owned here, so a failed follow-up step leaves it in the ledger for
       // the reaper instead of creating a server nobody can find again.
-      const post = await this.postCreate(pack, leaseId, name, id, region, native, userData);
-      if (!post) outcomeUnknown = true;
+      const post = await this.postCreate(pack, leaseId, name, id, attempt.region, native, userData);
+      if (post === 'unknown') outcomeUnknown = true;
+      else if (post === 'done') {
+        if (configures) this.setServer(leaseId, name, id, 'active');
+      } else {
+        // The provider refused to finish a server that exists. The create's own answer named
+        // this server (it carries the lease marker and label the create sent), so the lease's
+        // receipt proves it ours exactly as a settled create does: the proof stays, and the
+        // server is deleted with the lease's own recipe even if it later drops its tag (the
+        // lease is `deleted` only once that proves the server gone).
+        this.sql.exec(
+          'UPDATE leases SET serverProven = 1 WHERE leaseId = ?',
+          leaseId,
+        );
+        this.sql.exec(
+          "UPDATE leases SET state = 'deleting', nextAttemptAt = ?, lastError = ?, lastErrorAt = ? WHERE leaseId = ?",
+          this.clock.now(),
+          post.refused,
+          this.clock.now(),
+          leaseId,
+        );
+        await this.schedule().catch(() => undefined);
+        return reject(502, 'create_outcome_unknown');
+      }
     }
     // The provider acknowledged a create but the server never became readable inside the
     // pack's poll budget. Its id is in the ledger, so the reaper keeps owning it: the next
     // attempt re-reads the exact server, adopts it when it is real, and proves absence when
     // it is not — without one, the lease would sit in `creating` until its TTL.
-    if (!outcomeUnknown && followed !== null && followed.pending) {
+    if (followed !== null && followed.refusal === null && followed.pending) {
       this.sql.exec(
         "UPDATE leases SET state = 'creating', serverId = ?, nextAttemptAt = ?, lastError = ?, lastErrorAt = ? WHERE leaseId = ?",
         followed.id ?? id,
@@ -1172,6 +1462,10 @@ export class LeaseLedger {
         this.clock.now(),
         leaseId,
       );
+      // The create answer named this server: the lease's own receipt is what proves it,
+      // exactly as one that settled did, so a tag it later loses never strands it.
+      if (followed.id !== null && followed.id !== undefined)
+        this.sql.exec('UPDATE leases SET serverProven = 1 WHERE leaseId = ?', leaseId);
       await this.schedule().catch(() => undefined);
       return reject(502, 'create_outcome_unknown');
     }
@@ -1184,13 +1478,16 @@ export class LeaseLedger {
         this.clock.now(),
         leaseId,
       );
+      // The provider named this server in its own answer (a settled operation or a create
+      // row with no follow-up): the lease's receipt is its proof, recorded here with the id.
+      if (id !== null) this.sql.exec('UPDATE leases SET serverProven = 1 WHERE leaseId = ?', leaseId);
       await this.schedule().catch(() => undefined);
       return reject(502, 'create_outcome_unknown');
     }
     if (
-      native &&
-      id &&
-      server &&
+      native !== null &&
+      id !== null &&
+      server !== null &&
       pointer(server, pack.receipt.name) === name &&
       hasLeaseMarker(pack, server, leaseId) &&
       hasLabel(pack, server, limits)
@@ -1205,15 +1502,20 @@ export class LeaseLedger {
         201,
       );
     }
+    // The provider answered this create and named no server: whatever a refused earlier
+    // placement recorded, this answer is not a refusal, and a server may exist.
+    if (native !== null) rejection = 0;
     // Every placement the customer approved refused with the same definitive class: the
     // caller learns the reason immediately. Anything else stays `create_outcome_unknown`
     // because a server may exist on an unanswered attempt.
     // A rate-limited tail is definitive: nothing was sent for the untouched placements,
     // and every placement that reached the provider refused, so nothing was created.
-    const refused = !ambiguous && rejection !== 0;
+    // A placement the provider accepted, even without naming a server, is not a refusal.
+    const refused =
+      !ambiguous && rejection !== 0 && !attempts.some((attempt) => attempt.outcome === 'created');
     this.sql.exec(
       'UPDATE leases SET createRejected = ?, lastError = ? WHERE leaseId = ?',
-      Number(refused),
+      refused ? (unreadable ? refusedUnreadably : refusedReadably) : 0,
       refused
         ? rateLimited
           ? 'provider_rate_limited'
@@ -1221,6 +1523,7 @@ export class LeaseLedger {
         : 'create_outcome_unknown',
       leaseId,
     );
+    if (refused) await this.concludeRefusal(leaseId);
     if (refused && (classifiedRejection !== null || rateLimited))
       return Response.json(
         { error: rateLimited ? 'provider_rate_limited' : classifiedRejection, attempts },
@@ -1272,34 +1575,133 @@ export class LeaseLedger {
         packHash: hash,
       };
     if (expectedServerId) {
-      const base = markerScopedServerPath(pack, region);
-      if (base === null) throw new ProviderError('provider_unavailable');
-      // The path already carries the region when the pack scopes by region.
-      const response = await this.providerRequest(
-        `${base.pathname}/${expectedServerId}${base.search}`,
-        'GET',
-        undefined,
-        pack,
-      );
-      const absent = await this.exactAbsence(pack, response);
-      if (absent === false) {
-        return {
-          absent: false as const,
-          serverId: expectedServerId,
-          reason: 'provider_server_present' as const,
-          packHash: hash,
-        };
+      const absence = pack.teardown.absence;
+      if (absence.kind === 'absent_from_list') {
+        const renderedRegion = regionPlaceholder(region);
+        let path = absence.pathTemplate;
+        if (path.includes('{region}')) {
+          if (renderedRegion === null) throw new ProviderError('provider_unavailable');
+          path = path.replaceAll('{region}', renderedRegion);
+        }
+        const query = absence.query
+          ? new URLSearchParams(
+              Object.entries(absence.query).map(([k, v]): [string, string] => [
+                k,
+                renderedRegion !== null ? v.replaceAll('{region}', renderedRegion) : v,
+              ]),
+            ).toString()
+          : '';
+        const response = await this.providerRequest(
+          query ? `${path}?${query}` : path,
+          absence.method ?? 'GET',
+          absence.body,
+          pack,
+          absence.action,
+        );
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw new ProviderError('provider_unavailable');
+        }
+        const body = await response.json().catch(() => null);
+        const rows = body && typeof body === 'object' ? pointer(body, absence.collectionPointer) : undefined;
+        if (!Array.isArray(rows)) throw new ProviderError('provider_unavailable');
+        if (absence.requireNonEmptyList && rows.length === 0)
+          throw new ProviderError('provider_unavailable');
+        if (rows.some((row) => String(pointer(row, absence.idPointer)) === expectedServerId)) {
+          return {
+            absent: false as const,
+            serverId: expectedServerId,
+            reason: 'provider_server_present' as const,
+            packHash: hash,
+          };
+        }
+      } else {
+        const base = markerScopedServerPath(pack, region);
+        if (base === null) throw new ProviderError('provider_unavailable');
+        let path = `${base.pathname}/${expectedServerId}${base.search}`;
+        let method = 'GET';
+        let body: Json | undefined;
+        let action: string | undefined;
+        if (absence.kind === 'terminated_state' || absence.kind === 'typed_exception') {
+          const renderedRegion = regionPlaceholder(region);
+          let tpl = absence.pathTemplate.replaceAll('{id}', encodeURIComponent(expectedServerId));
+          if (tpl.includes('{region}')) {
+            if (renderedRegion === null) throw new ProviderError('provider_unavailable');
+            tpl = tpl.replaceAll('{region}', renderedRegion);
+          }
+          const query = absence.query
+            ? new URLSearchParams(
+                Object.entries(absence.query).map(([k, v]): [string, string] => [
+                  k,
+                  (renderedRegion !== null ? v.replaceAll('{region}', renderedRegion) : v).replaceAll(
+                    '{id}',
+                    encodeURIComponent(expectedServerId),
+                  ),
+                ]),
+              ).toString()
+            : '';
+          path = query ? `${tpl}?${query}` : tpl;
+          method = absence.method ?? 'GET';
+          action = absence.action;
+          body = absence.body
+            ? (JSON.parse(
+                JSON.stringify(absence.body)
+                  .replaceAll('{id}', expectedServerId)
+                  .replaceAll('{region}', renderedRegion ?? ''),
+              ) as Json)
+            : undefined;
+        }
+        const response = await this.providerRequest(path, method, body, pack, action);
+        const absent = await this.exactAbsence(pack, response);
+        if (absent === false) {
+          return {
+            absent: false as const,
+            serverId: expectedServerId,
+            reason: 'provider_server_present' as const,
+            packHash: hash,
+          };
+        }
       }
     }
     return { absent: true as const, serverId: null, reason: null, packHash: hash };
   }
 
   /**
-   * Whether one exact server read proves absence. A documented 404 does; a `200` does
-   * only when the pack declares the terminal state a tombstone carries. Every other
-   * answer (a live state, a malformed body, an outage) is not absence and throws.
+   * Whether one exact server read proves absence. Supports `status` (404 + optional
+   * `terminalStates`), `terminated_state` (200 with terminal lifecycle state), and
+   * `typed_exception` (4xx JSON-RPC / typed error code). Every other answer throws.
    */
   private async exactAbsence(pack: PolicyPack, response: Response): Promise<boolean> {
+    const absence = pack.teardown.absence;
+    if (absence.kind === 'typed_exception') {
+      if (absence.statuses.includes(response.status)) {
+        const body = await response.json().catch(() => null);
+        const code =
+          body && typeof body === 'object' ? pointer(body, absence.codePointer) : undefined;
+        if (matchesTypedCode(code, absence.codes)) return true;
+        throw new ProviderError('provider_unavailable');
+      }
+      if (response.status === 200) {
+        await response.body?.cancel();
+        return false;
+      }
+      await response.body?.cancel();
+      throw new ProviderError('provider_unavailable');
+    }
+    if (absence.kind === 'terminated_state') {
+      if (response.status === 404 && absence.accept404 !== false) {
+        await response.body?.cancel();
+        return true;
+      }
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        throw new ProviderError('provider_unavailable');
+      }
+      const body = await response.json().catch(() => null);
+      const state =
+        body && typeof body === 'object' ? pointer(body, absence.pointer) : undefined;
+      return typeof state === 'string' && absence.values.includes(state);
+    }
     if (response.status === 404) {
       await response.body?.cancel();
       return true;
@@ -1308,9 +1710,7 @@ export class LeaseLedger {
       await response.body?.cancel();
       throw new ProviderError('provider_unavailable');
     }
-    const terminals = pack.teardown.absence.kind === 'status'
-      ? pack.teardown.absence.terminalStates
-      : undefined;
+    const terminals = absence.kind === 'status' ? absence.terminalStates : undefined;
     const body = await response.json().catch(() => null);
     const state = terminals === undefined ? undefined : pointer(body, terminals.pointer);
     return (
@@ -1402,6 +1802,7 @@ export class LeaseLedger {
     );
     const skipped = new Set<string>();
     const onSkipped = (dependency: string) => skipped.add(dependency);
+    let unproven = false;
     const result = (
       conclusion: EmergencyReapResult['conclusion'],
       serverId: string | null,
@@ -1412,12 +1813,18 @@ export class LeaseLedger {
       conclusion,
       ...(error === undefined ? {} : { error }),
       ...(skipped.size === 0 ? {} : { skipped: [...skipped].sort() }),
+      ...(unproven ? { unprovenServer: true as const } : {}),
     });
     for (;;) {
       const row = this.get(leaseId);
       if (!row) return result('deleted', null);
       try {
-        const retry = await this.remove(row, { onSkipped });
+        const retry = await this.remove(row, {
+          onSkipped,
+          onUnownedServer: () => {
+            unproven = true;
+          },
+        });
         const after = this.get(leaseId);
         if (retry === null) {
           if (after?.state === 'deleted')
@@ -1487,7 +1894,9 @@ export class LeaseLedger {
           (next) => this.storage.put(key, next),
           {
             region: this.emergencyRegion(leaseId),
-            request: (method, path, query, body) =>
+            // This server was found by the lease's own marker search: it is proven ours.
+            serverProven: true,
+            request: (method, path, query, body, action) =>
               this.providerRequest(
                 query && Object.keys(query).length
                   ? `${path}?${new URLSearchParams(query)}`
@@ -1495,6 +1904,7 @@ export class LeaseLedger {
                 method,
                 body,
                 pack,
+                action,
               ),
             findMarked: () => this.findByMarker(pack, leaseId, this.emergencyRegion(leaseId)),
             noteMarked: () => undefined,
@@ -1507,8 +1917,8 @@ export class LeaseLedger {
               if (kind === 'primary_ips')
                 this.sql.exec('INSERT OR IGNORE INTO primary_ips_owned VALUES (?)', value);
             },
-            // An unprovable cascade must never keep the lease-marked server alive.
-            skipUnownedDependencies: true,
+            // An unprovable dependency is left where it is and reported: it never keeps
+            // the lease-marked server alive.
             noteSkippedDependency: (kind: string, value: string) => skipped.add(`${kind}:${value}`),
           },
         );
@@ -1656,7 +2066,28 @@ export class LeaseLedger {
   async requestDelete(id: string) {
     const row = this.get(id);
     if (!row) return reject(404, 'lease_not_found');
-    if (row.pruneAt !== null) return json({ lease: leaseJson(this.provider, row, this.clock.now()) });
+    if (row.pruneAt !== null) {
+      // A refused lease whose absence is still unproven is looked up again on request.
+      if (
+        row.state === 'failed' &&
+        row.createRejected === refusedReadably &&
+        row.serverId === null &&
+        row.absenceConfirmedAt === null
+      ) {
+        try {
+          if (!(await this.markedServer(row)))
+            this.sql.exec(
+              "UPDATE leases SET absenceConfirmedAt = ? WHERE leaseId = ? AND state = 'failed'",
+              this.clock.now(),
+              id,
+            );
+        } catch (error) {
+          if (!(error instanceof ProviderError)) throw error;
+          return reject(503, 'provider_unavailable');
+        }
+      }
+      return json({ lease: leaseJson(this.provider, this.get(id)!, this.clock.now()) });
+    }
 
     try {
       await this.storage.transaction(async () => {
@@ -1810,13 +2241,29 @@ export class LeaseLedger {
       this.sql.exec('UPDATE servers SET id = ? WHERE name = ?', id, name);
       this.sql.exec(
         `UPDATE leases SET serverId = ?, state = ?, lastError = NULL,
-          nextAttemptAt = CASE WHEN ? = 'active' THEN NULL ELSE nextAttemptAt END
+          nextAttemptAt = CASE WHEN ? = 'active' THEN NULL ELSE nextAttemptAt END,
+          -- The lease is finished on THIS exact server: the same write records that its
+          -- server is proven the lease's own, so a tag it later loses never strands it.
+          serverProven = CASE WHEN ? = 'active' THEN 1 ELSE serverProven END
           WHERE leaseId = ?`,
         id,
         state,
         state,
+        state,
         leaseId,
       );
+    });
+  }
+
+  /**
+   * Give back a server id the create recorded before its operation had settled. Called only
+   * when the provider's own operation proves the create made nothing: the row stays as the
+   * lease's name (so the absence walk and the exact read still run) and owns no id.
+   */
+  private releaseServer(leaseId: string, name: string) {
+    this.storage.transactionSync(() => {
+      this.sql.exec('UPDATE servers SET id = NULL WHERE name = ?', name);
+      this.sql.exec('UPDATE leases SET serverId = NULL WHERE leaseId = ?', leaseId);
     });
   }
 
@@ -1831,22 +2278,130 @@ export class LeaseLedger {
     leaseId: string,
     name: string,
     acknowledged: Json,
-    acknowledgedId: string,
     region: string | null,
-  ): Promise<{ id: string | null; server: Json | null; ready: boolean; pending: boolean }> {
+  ): Promise<{
+    id: string | null;
+    server: Json | null;
+    ready: boolean;
+    pending: boolean;
+    /** The class a settled operation states, when the pack declares how to read it. */
+    refusal: ClassifiedRefusal | null;
+  }> {
+    const taskConfig = pack.lease.pollCreateTask;
+    const identifiers = new RegExp(`^(?:${pack.lease.serverIdPattern})$`);
+    if (taskConfig !== undefined) {
+      const taskPolls = taskConfig.maxPolls ?? 10;
+      const taskPollMs = taskConfig.pollIntervalMs ?? 1000;
+      const rawTaskId = pointer(acknowledged, taskConfig.taskIdPointer);
+      const taskId =
+        typeof rawTaskId === 'string' || typeof rawTaskId === 'number' ? String(rawTaskId) : null;
+      if (taskId === null || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(taskId))
+        return { id: null, server: null, ready: false, pending: false, refusal: null };
+      let id: string | null = null;
+      for (let poll = 0; poll < taskPolls; poll++) {
+        const response = await this.operationRead(
+          pack,
+          taskConfig.taskPathTemplate,
+          taskId,
+          region,
+          taskConfig.taskQuery,
+        );
+        if (response === null) break;
+        const state = pointer(response, taskConfig.taskStatePointer);
+        if (typeof state === 'string' && (taskConfig.failedStates ?? []).includes(state)) {
+          const code =
+            taskConfig.resultErrorPointer && taskConfig.resultErrorCodePointer &&
+            record(pointer(response, taskConfig.resultErrorPointer)) !== null
+              ? pointer(response, taskConfig.resultErrorCodePointer)
+              : null;
+          const refusal =
+            typeof code === 'string'
+              ? (pack.lease.operationErrors?.find((row) => row.values.includes(code))?.as ?? null)
+              : null;
+          return refusedFollowUp(id, refusal);
+        }
+        const completed =
+          taskConfig.completedStates !== undefined
+            ? typeof state === 'string' && taskConfig.completedStates.includes(state)
+            : typeof state === 'string' && !(taskConfig.pendingStates ?? []).includes(state);
+        const namedRaw = pointer(response, taskConfig.resultIdPointer);
+        const named =
+          typeof namedRaw === 'string' || typeof namedRaw === 'number' ? String(namedRaw) : null;
+        if (named !== null && identifiers.test(named)) {
+          id = named;
+          this.setServer(leaseId, name, id, 'creating');
+        }
+        if (completed) {
+          if (taskConfig.resultErrorPointer && taskConfig.resultErrorCodePointer &&
+              record(pointer(response, taskConfig.resultErrorPointer)) !== null) {
+            const code = pointer(response, taskConfig.resultErrorCodePointer);
+            const refusal =
+              typeof code === 'string'
+                ? (pack.lease.operationErrors?.find((row) => row.values.includes(code))?.as ?? null)
+                : null;
+            if (refusal !== null) return refusedFollowUp(id, refusal);
+          }
+          break;
+        }
+        if (poll + 1 < taskPolls) await sleep(taskPollMs);
+      }
+      if (id === null) return { id: null, server: null, ready: false, pending: true, refusal: null };
+      const exactPath = (() => {
+        if (taskConfig.exactPathTemplate) {
+          const renderedRegion = regionPlaceholder(region);
+          let tpl = taskConfig.exactPathTemplate.replaceAll('{id}', encodeURIComponent(id));
+          if (tpl.includes('{region}')) {
+            if (renderedRegion === null) return null;
+            tpl = tpl.replaceAll('{region}', renderedRegion);
+          }
+          const qs = taskConfig.exactQuery
+            ? new URLSearchParams(
+                Object.entries(taskConfig.exactQuery).map(([k, v]): [string, string] => [
+                  k,
+                  (renderedRegion !== null ? v.replaceAll('{region}', renderedRegion) : v).replaceAll(
+                    '{id}',
+                    encodeURIComponent(id),
+                  ),
+                ]),
+              ).toString()
+            : '';
+          return qs ? `${tpl}?${qs}` : tpl;
+        }
+        const scoped = markerScopedServerPath(pack, region);
+        return scoped === null
+          ? `${serverPath(pack)}/${encodeURIComponent(id)}`
+          : `${scoped.pathname}/${encodeURIComponent(id)}${scoped.search}`;
+      })();
+      if (exactPath === null || exactPath.includes('{'))
+        return { id, server: null, ready: false, pending: true, refusal: null };
+      for (let poll = 0; poll < Math.max(taskPolls, 1); poll++) {
+        const response = await this.providerRequest(exactPath, 'GET', undefined, pack);
+        if (response.status === 200) {
+          const body = record(await response.json().catch(() => null));
+          const row = record(pointer(body, pack.receipt.root));
+          if (row !== null && pointer(row, pack.receipt.name) === undefined && poll + 1 < Math.max(taskPolls, 1)) {
+            await sleep(taskPollMs);
+            continue;
+          }
+          return { id, server: row, ready: false, pending: false, refusal: null };
+        }
+        await response.body?.cancel();
+        if (response.status !== 404 && !response.ok) break;
+        if (poll + 1 < Math.max(taskPolls, 1)) await sleep(taskPollMs);
+      }
+      return { id, server: null, ready: false, pending: true, refusal: null };
+    }
     const config = pack.lease.createFollowUp;
+    const refuses = (answer: unknown) => classifyOperationRefusal(pack, answer);
     const pollMs = config?.pollIntervalMs ?? 1000;
     const polls = config?.maxPolls ?? 10;
-    const identifiers = new RegExp(`^(?:${pack.lease.serverIdPattern})$`);
     let id: string | null = null;
     if (config?.idFrom === 'request-name') id = identifiers.test(name) ? name : null;
     else if (config?.responseIdPointer !== undefined) {
       const value = pointer(acknowledged, config.responseIdPointer);
       id = typeof value === 'string' || typeof value === 'number' ? String(value) : null;
       if (id !== null && !identifiers.test(id)) id = null;
-    } else id = acknowledgedId;
-    if (id === null && config?.operationIdPointer !== undefined)
-      id = this.operationTarget(pack, acknowledged, region);
+    } else id = nativeServerId(pack, record(pointer(acknowledged, pack.receipt.root)));
     if (id !== null) this.setServer(leaseId, name, id, 'creating');
     // A provider's operation is polled separately: the server id (or the name) only
     // becomes readable once the operation reached one of the pack's ready states.
@@ -1867,8 +2422,14 @@ export class LeaseLedger {
         const state = config.operationStatePointer === undefined
           ? undefined
           : pointer(response, config.operationStatePointer);
-        if (typeof state === 'string' && (config.failedStates ?? []).includes(state)) return { id, server: null, ready: true, pending: false };
+        if (typeof state === 'string' && (config.failedStates ?? []).includes(state))
+          return refusedFollowUp(id, refuses(response));
         const ready = typeof state === 'string' && !(config.pendingStates as string[]).includes(state);
+        // A provider may settle a create `DONE` carrying its refusal (a GCE insert with no
+        // capacity does), so a settled operation that explains its error stops here instead
+        // of reading back a server that waiting can never bring into existence.
+        const refusal = ready ? refuses(response) : null;
+        if (refusal !== null) return refusedFollowUp(id, refusal);
         // An operation answer names the SERVER only through the pack's declared pointer;
         // without one, the value at the receipt's id is the operation's own id, never a server.
         const value = config.responseIdPointer === undefined
@@ -1884,7 +2445,7 @@ export class LeaseLedger {
         await sleep(pollMs);
       }
     }
-    if (id === null) return { id: null, server: null, ready: false, pending: false };
+    if (id === null) return { id: null, server: null, ready: false, pending: false, refusal: null };
     // The server id is owned before the readback, so even a readback that times out
     // leaves the reaper able to delete exactly this server.
     const path = markerScopedServerPath(pack, region);
@@ -1892,7 +2453,7 @@ export class LeaseLedger {
       path === null
         ? `${serverPath(pack)}/${encodeURIComponent(id)}`
         : `${path.pathname}/${encodeURIComponent(id)}${path.search}`;
-    if (exactPath.includes('{')) return { id, server: null, ready: false, pending: true };
+    if (exactPath.includes('{')) return { id, server: null, ready: false, pending: true, refusal: null };
     for (let poll = 0; poll < Math.max(polls, 1); poll++) {
       const response = await this.providerRequest(
         exactPath,
@@ -1909,7 +2470,7 @@ export class LeaseLedger {
           await sleep(pollMs);
           continue;
         }
-        return { id, server: row, ready: false, pending: false };
+        return { id, server: row, ready: false, pending: false, refusal: null };
       }
       await response.body?.cancel();
       // A read that has not named the server yet is the provider still settling or a route
@@ -1918,30 +2479,38 @@ export class LeaseLedger {
       if (response.status !== 404 && !response.ok) break;
       if (poll + 1 < Math.max(polls, 1)) await sleep(pollMs);
     }
-    return { id, server: null, ready: false, pending: true };
+    return { id, server: null, ready: false, pending: true, refusal: null };
   }
 
-  /** The id an operation answer names, when the operation itself carries one. */
-  private operationTarget(pack: PolicyPack, acknowledged: Json, region: string | null): string | null {
-    void region;
-    const config = pack.lease.createFollowUp!;
-    const value = pointer(acknowledged, config.responseIdPointer ?? `${pack.receipt.root}${pack.receipt.id}`);
-    return typeof value === 'string' || typeof value === 'number' ? String(value) : null;
-  }
 
-  /** One read of a provider operation, or null when it cannot be read at all. */
+
+  /** One read of a provider operation/task, or null when it cannot be read at all. */
   private async operationRead(
     pack: PolicyPack,
     template: string,
     operation: string,
     region: string | null,
+    query?: Record<string, string>,
   ): Promise<Json | null> {
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(operation)) return null;
+    const renderedRegion = regionPlaceholder(region);
     let path = template.replaceAll('{op}', encodeURIComponent(operation));
     if (path.includes('{region}')) {
-      const rendered = regionPlaceholder(region);
-      if (rendered === null) return null;
-      path = path.replaceAll('{region}', rendered);
+      if (renderedRegion === null) return null;
+      path = path.replaceAll('{region}', renderedRegion);
+    }
+    if (query && Object.keys(query).length > 0) {
+      const params = new URLSearchParams();
+      for (const [k, v] of Object.entries(query)) {
+        if (v.includes('{region}') && renderedRegion === null) return null;
+        params.set(
+          k,
+          v
+            .replaceAll('{op}', operation)
+            .replaceAll('{region}', renderedRegion ?? ''),
+        );
+      }
+      path = `${path}?${params.toString()}`;
     }
     const response = await this.providerRequest(path, 'GET', undefined, pack);
     if (!response.ok) {
@@ -1965,9 +2534,9 @@ export class LeaseLedger {
     region: string | null,
     created: Json,
     userData: string,
-  ): Promise<boolean> {
+  ): Promise<'done' | 'unknown' | { refused: string }> {
     const steps = pack.lease.postCreate ?? [];
-    if (steps.length === 0) return true;
+    if (steps.length === 0) return 'done';
     // The created devices ride beside the server envelope in the create answer, so the
     // collection pointers are read from the whole answer, not from the server row.
     const createdRow = record(pointer(created, pack.receipt.root)) ?? created;
@@ -2013,19 +2582,19 @@ export class LeaseLedger {
       const items = step.forEachFromCreate
         ? createCollectionItems(pack, created, step.forEachFromCreate)
         : [''];
-      if (items === null) return false;
+      if (items === null) return 'unknown';
       for (const item of items) {
         const path = fill(step.pathTemplate, item);
-        if (!path.startsWith('/') || /[{}]/.test(path)) return false;
+        if (!path.startsWith('/') || /[{}]/.test(path)) return 'unknown';
         let body: Json | undefined;
         if (step.bodyTemplate !== undefined) {
           if (step.contentType === 'text/plain') {
             const raw = step.bodyTemplate;
-            if (typeof raw !== 'string') return false;
+            if (typeof raw !== 'string') return 'unknown';
             const rendered = renderRawBody(raw, item, values, regionRendered);
             // A placeholder this relay cannot fill is a refused step, never a literal brace
             // on the provider's wire.
-            if (rendered === null) return false;
+            if (rendered === null) return 'unknown';
             body = rendered as unknown as Json;
           } else if (isTagCreateVolume(step.bodyTemplate)) {
             // An update that takes the whole resource: the created row goes back with only
@@ -2035,7 +2604,7 @@ export class LeaseLedger {
               itemIds[index]?.get(item) ?? null,
               values,
             );
-            if (tagged === null) return false;
+            if (tagged === null) return 'unknown';
             body = tagged;
           } else {
             body = fillJson(step.bodyTemplate, (value) => fillBody(value, item)) as Json;
@@ -2051,11 +2620,22 @@ export class LeaseLedger {
           step.contentType === 'text/plain' ? (body as unknown as string) : undefined,
         );
         const status = response.status;
+        if (step.expectStatus.includes(status)) {
+          await response.body?.cancel();
+          continue;
+        }
+        const failure = postCreateRejections.includes(status)
+          ? record(await response.clone().json<Json>().catch(() => null))
+          : null;
         await response.body?.cancel();
-        if (!step.expectStatus.includes(status)) return false;
+        if (failure === null) return 'unknown';
+        return {
+          refused:
+            classifiedCreateFailure(pack, status, failure) ?? 'provider_create_rejected',
+        };
       }
     }
-    return true;
+    return 'done';
   }
 
   /**
@@ -2100,7 +2680,7 @@ export class LeaseLedger {
   private finish(
     row: LeaseRow,
     state: 'deleted' | 'failed' | 'needs_attention',
-    skipped = 0,
+    _skipped = 0,
     reason?: string,
     receipt?: {
       serverId: string;
@@ -2111,6 +2691,8 @@ export class LeaseLedger {
       relayVersion: string;
       signature: string;
     },
+    /** The `kind:id` items a finished teardown deliberately left in place. */
+    retained: string[] = [],
   ) {
     const now = this.clock.now();
     this.storage.transactionSync(() => {
@@ -2123,18 +2705,27 @@ export class LeaseLedger {
         `UPDATE leases SET state = ?, absenceConfirmedAt = ?, pruneAt = ?, nextAttemptAt = NULL,
           lastError = ?, lastErrorAt = ? WHERE leaseId = ?`,
         state,
-        state === 'deleted' ? now : null,
+        // A `failed` lease is proven absent only when the provider explained its refusal
+        // and no create answer ever named a server. Every caller has looked first.
+        state === 'deleted' ||
+          (state === 'failed' && row.createRejected === refusedReadably && row.serverId === null)
+          ? now
+          : null,
         now + retentionMs,
         state === 'failed'
           ? (reason ?? row.lastError ?? 'provider_create_rejected')
           : state === 'needs_attention'
             ? (reason ?? 'teardown_needs_attention')
-            : skipped > 0
-              ? 'teardown_unowned_items'
-              : null,
+            : (reason ?? null),
         state === 'failed' || state === 'needs_attention' ? now : null,
         row.leaseId,
       );
+      if (retained.length)
+        this.sql.exec(
+          'UPDATE leases SET teardownRetained = ? WHERE leaseId = ?',
+          JSON.stringify(retained),
+          row.leaseId,
+        );
       if (receipt)
         this.sql.exec(
           `INSERT INTO receipts (leaseId, serverId, createdAt, deleteRequestedAt,
@@ -2162,10 +2753,137 @@ export class LeaseLedger {
     }
   }
 
+  /** The id of the server carrying this lease's marker, where the lease was placed. */
+  private markedServer(row: LeaseRow) {
+    const pack = this.packFor(row);
+    return this.findByMarker(pack, row.leaseId, this.leaseRegion(row, pack));
+  }
+
+  /**
+   * Settle a refused create at once, after a marker lookup agrees that nothing exists. A
+   * lookup that fails or finds a server leaves the lease to the reaper.
+   */
+  private async concludeRefusal(leaseId: string) {
+    const row = this.get(leaseId);
+    if (!row || row.createRejected !== refusedReadably) return;
+    try {
+      if (await this.markedServer(row)) return;
+    } catch (error) {
+      if (!(error instanceof ProviderError)) throw error;
+      return;
+    }
+    // A delete may have arrived while the lookup was in flight; it then owns the lease.
+    const current = this.get(leaseId);
+    if (current && current.state === 'creating' && current.deleteRequestedAt === null)
+      this.finish(current, 'failed');
+  }
+
+  /**
+   * Read the placement value a pack pins with the relay's own credential, and refuse (`false`)
+   * when it cannot be proven: no declared read, a malformed organization or region, an
+   * unreadable answer, a row that is not the default the pack names, or a value the lease
+   * itself states differently. The read is one exact account object, never a list walk.
+   */
+  private async readPlacement(
+    pack: PolicyPack,
+    placements: Json[],
+    /** The caller's own body: a placement it states proves nothing, and must agree. */
+    stated: Json,
+  ): Promise<Record<string, string | null> | false> {
+    const declaration = pack.rules.placementRead;
+    if (!declaration) return {};
+    const placement = declaration.placement;
+    if (
+      !(pack.rules.createAllocation?.pinned ?? []).some(
+        (entry) => entry.from === `relay.${placement}`,
+      )
+    )
+      return {};
+    // A network read is scoped to the one region this request's placements agree on; a relay
+    // serving several regions without one answer refuses instead of guessing.
+    const region =
+      declaration.read.default === 'network' ? this.requestedRegion(pack, placements) : null;
+    if (region === false) return false;
+    const declared =
+      declaration.read.default === 'network' ? pack.rules.defaultNetwork : pack.rules.defaultProject;
+    if (!declared) return false;
+    if (declared.pathTemplate.includes('{region}') && region === null) return false;
+    const path = declared.pathTemplate.replaceAll('{region}', region ?? '');
+    if (/[{}]/.test(path)) return false;
+    const query = declaration.read.default === 'network' ? declaration.read.query : declared.query;
+    const search = placementSearch(query, this.env, region);
+    if (search === null) return false;
+    let response: Response;
+    try {
+      response = await this.providerRequest(path + search, 'GET', undefined, pack);
+    } catch {
+      return false;
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      return false;
+    }
+    const body = await response.json().catch(() => null);
+    // The answer is the same collection the pack's own default is read from; only the one
+    // row it names as the account's default counts. `defaultNetwork` names the single row
+    // with `matchField`/`matchEquals`; `defaultProject` reads an account that holds exactly
+    // one project (Scaleway answers `/account/v3/projects` with that one row).
+    const rows = pointer(body, declared.listPointer);
+    const row = exactDefault(rows, declared.matchField, declared.matchEquals);
+    if (row === undefined) return false;
+    const value = pointer(row, declared.idField);
+    if (typeof value !== 'string' || !placementId.test(value)) return false;
+    // Only a placement the CALLER states is compared: a lease that names this project or
+    // network must name exactly the one the relay read, and one that names neither is the
+    // pack's default. The value itself is always the relay's own read.
+    const fromLease = placement === 'project' ? stated.project : stated.defaultNetworkId;
+    if (
+      fromLease !== undefined &&
+      (typeof fromLease !== 'string' || fromLease !== value)
+    )
+      return false;
+    return { [`relay.${placement}`]: value };
+  }
+
+  /**
+   * The region every placement of this request names, or the relay's one allowed region when
+   * the pack carries the region in its endpoint. `false` when the placements disagree.
+   */
+  private requestedRegion(pack: PolicyPack, placements: Json[]): string | null | false {
+    if (pack.rules.regionField === null) return this.singleAllowedRegion(pack);
+    const named = new Set(
+      placements.map((placement) => stringOrNull(pointer(placement, pack.rules.regionField!))),
+    );
+    if (named.size !== 1) return false;
+    return [...named][0]!;
+  }
+
   private async recover(row: LeaseRow) {
     const pack = this.packFor(row);
-    const id = await this.findByMarker(pack, row.leaseId);
-    if (id) this.setServer(row.leaseId, row.serverName, id, 'active');
+    const id = await this.findByMarker(pack, row.leaseId, this.leaseRegion(row, pack));
+    // The marker search proves the server this lease's own (only a row carrying its exact
+    // marker is returned): a server it finds rides the teardown below.
+    if (id !== null && row.serverProven !== 1)
+      this.sql.exec('UPDATE leases SET serverProven = 1 WHERE leaseId = ?', row.leaseId);
+    const unfinished = id !== null && postCreateSteps(pack) > 0;
+    if (unfinished) {
+      // The server exists but its steps never finished (on a Relay before 2.5.0, never
+      // provably). They are not re-run, because that would mean keeping the caller's user
+      // data: the server is deleted with the lease's own recipe.
+      this.storage.transactionSync(() => {
+        this.sql.exec('UPDATE servers SET id = ? WHERE name = ?', id, row.serverName);
+        this.sql.exec(
+          `UPDATE leases SET serverId = ?, state = 'deleting', nextAttemptAt = ?,
+            lastError = COALESCE(lastError, 'create_outcome_unknown'),
+            lastErrorAt = COALESCE(lastErrorAt, ?)
+            WHERE leaseId = ?`,
+          id,
+          this.clock.now(),
+          this.clock.now(),
+          row.leaseId,
+        );
+      });
+    } else if (id) this.setServer(row.leaseId, row.serverName, id, 'active');
     else if (row.createRejected) this.finish(row, 'failed');
     else
       this.sql.exec(
@@ -2199,9 +2917,73 @@ export class LeaseLedger {
     );
   }
 
+  /**
+   * Keep what one teardown attempt concluded: the dependencies it proved are the lease's
+   * own (so a later attempt or a later delete never re-reads them) and the items it left in
+   * place (so the lease's final state names them). Both are unions: an attempt never
+   * widens what it may delete, only records what it proved.
+   */
+  private rememberTeardown(leaseId: string, owned?: string[], retained?: string[]) {
+    if (!owned?.length && !retained?.length) return;
+    const stored = this.get(leaseId);
+    if (!stored) return;
+    const merge = (previous: string | null, next?: string[]) =>
+      [...new Set([...storedItems(previous), ...(next ?? [])])].sort();
+    this.sql.exec(
+      'UPDATE leases SET teardownOwned = ?, teardownRetained = ? WHERE leaseId = ?',
+      JSON.stringify(merge(stored.teardownOwned, owned)),
+      JSON.stringify(merge(stored.teardownRetained, retained)),
+      leaseId,
+    );
+  }
+
+  /**
+   * Drop the dependencies this attempt took through their delete. The recipe moves past an
+   * item only once its own `404` proved it gone, so every item behind the progress cursor is
+   * deleted, whatever an earlier attempt noted while a delete of it was still failing: a
+   * volume that is gone is never named as a kept one.
+   */
+  private forgetDeleted(leaseId: string, progress: TeardownState) {
+    const kept = storedItems(this.get(leaseId)?.teardownRetained ?? null);
+    if (!kept.length) return;
+    const pack =
+      (this.packs.store.hashFor(leaseId) === null
+        ? undefined
+        : this.packs.store.stored(this.packs.store.hashFor(leaseId)!)) ?? this.packs.current()?.pack;
+    const steps = pack?.teardown.steps ?? [];
+    const deleted = new Set<string>();
+    for (let step = 0; step < progress.step; step += 1) {
+      const forEach = steps[step]?.forEach;
+      if (!forEach) continue;
+      const source = progress.responses?.[String(forEach.fromStep)];
+      const value = pointer(source, forEach.pointer);
+      const rows =
+        forEach.sourceKind === 'object-values'
+          ? value !== null && typeof value === 'object' && !Array.isArray(value)
+            ? Object.entries(value as Record<string, unknown>)
+                .filter(([key]) => !forEach.skipKeyPrefix || !key.startsWith(forEach.skipKeyPrefix))
+                .map(([, row]) => row)
+            : null
+          : Array.isArray(value)
+            ? value
+            : null;
+      for (const row of rows ?? []) {
+        const id = forEach.idPointer === null ? row : pointer(row, forEach.idPointer);
+        if (typeof id === 'string' && id !== '') deleted.add(id);
+      }
+    }
+    const remaining = kept.filter((entry) => !deleted.has(entry.slice(entry.indexOf(':') + 1)));
+    if (remaining.length === kept.length) return;
+    this.sql.exec(
+      'UPDATE leases SET teardownRetained = ? WHERE leaseId = ?',
+      JSON.stringify(remaining),
+      leaseId,
+    );
+  }
+
   private async remove(
     row: LeaseRow,
-    emergency: { onSkipped?: (dependency: string) => void } = {},
+    emergency: { onSkipped?: (dependency: string) => void; onUnownedServer?: () => void } = {},
   ): Promise<number | null> {
     const refreshed = this.get(row.leaseId) ?? row;
     const pack = this.packFor(refreshed);
@@ -2214,14 +2996,30 @@ export class LeaseLedger {
       this.finish(refreshed, refreshed.createRejected && refreshed.deleteRequestedAt === null ? 'failed' : 'deleted');
       return null;
     }
+    // A server is proven this lease's own by a recorded fact, never by a guess:
+    // - `server_proven = 1`, written in the same write that made the lease `active` (its
+    //   post-create steps ran on exactly the server the create answer named), or by an
+    //   earlier proof the live marker agreed with;
+    // - `server_proven = 1` on a `creating` row: the create answer named this server (a
+    //   settled operation), so the lease's own receipt proves it even though its steps may
+    //   not have run yet.
+    // An `active` row of an earlier release is given that fact when the ledger opens
+    // (`leaseMigrations`). A `creating` row nothing proves is never covered: it can be live
+    // because a marker was already lost.
+    const proven = refreshed.serverProven === 1;
+    const key = 'teardown:' + refreshed.leaseId;
+    // The recipe's stored progress is read once here, the same way the catch below reads it:
+    // a dependency captured in it is named by both, whatever the pass goes on to do.
+    const progress = await this.storage.get<TeardownState>(key);
+    // What every provider-confirmed dependency the lease owns is, for this run too.
+    const ledgerOwned = new Set(storedItems(refreshed.teardownOwned));
+    const retained: string[] = [];
 
     // A different target restarts the recipe for that server from step one.
     if (refreshed.serverId !== null && refreshed.serverId !== id)
       this.setServer(refreshed.leaseId, refreshed.serverName, id, 'deleting');
     else if (refreshed.serverId === null) this.setServer(refreshed.leaseId, refreshed.serverName, id, 'deleting');
-    const key = 'teardown:' + refreshed.leaseId;
-    const state =
-      (await this.storage.get<TeardownState>(key)) ??
+    const state = progress ??
       initialTeardownState(id, recipeVersion(pack));
     let outcome;
     try {
@@ -2230,7 +3028,13 @@ export class LeaseLedger {
         refreshed.leaseId,
         id,
         state,
-        (next) => this.storage.put(key, next),
+        // The progress and what the attempt proved are one record in the ledger, not only
+        // the recipe's own file: an attempt that fails before its end still names the
+        // dependency it was taking through the delete.
+        async (next) => {
+          await this.storage.put(key, next);
+          this.rememberTeardown(refreshed.leaseId, next.owned, next.retained);
+        },
         {
           request: (method, path, query, body, action) =>
             this.providerRequest(
@@ -2243,30 +3047,41 @@ export class LeaseLedger {
           findMarked: () => this.findByMarker(pack, refreshed.leaseId, region),
           noteMarked: (marked) => this.setServer(refreshed.leaseId, refreshed.serverName, marked, 'deleting'),
           ownsDependency: (kind, value) =>
-            kind === 'primary_ips' &&
-            !!this.sql.exec('SELECT 1 FROM primary_ips_owned WHERE id = ?', value).toArray().length,
+            (kind === 'primary_ips' &&
+              !!this.sql.exec('SELECT 1 FROM primary_ips_owned WHERE id = ?', value).toArray().length) ||
+            ledgerOwned.has(`${kind}:${value}`),
           recordDependency: (kind, value) => {
             if (kind === 'primary_ips')
               this.sql.exec('INSERT OR IGNORE INTO primary_ips_owned VALUES (?)', value);
+            ledgerOwned.add(`${kind}:${value}`);
           },
           region,
-          // Only the local emergency reap skips an unprovable cascade. The normal reaper
-          // halts into `needs_attention` instead, because an operator can still intervene.
+          serverProven: proven,
+          // A dependency the recipe could not prove is left where it is and named: the
+          // local emergency reap reports it to its operator.
           ...(emergency.onSkipped
             ? {
-                skipUnownedDependencies: true,
                 noteSkippedDependency: (kind: string, value: string) =>
                   emergency.onSkipped?.(`${kind}:${value}`),
               }
             : {}),
+          noteUnownedServer: () => emergency.onUnownedServer?.(),
         },
       );
     } catch (error) {
       if (error instanceof TeardownError) throw new ProviderError(error.code);
       throw error;
     }
+    // What this attempt proved is the lease's own, and what it left in place, survive the
+    // attempt: a retry does not repeat a provider read it already settled, and the final
+    // state names every item the teardown deliberately kept. A dependency this attempt
+    // deleted is no longer kept, whatever an earlier attempt recorded: a deleted volume is
+    // never reported as a kept one.
+    this.rememberTeardown(refreshed.leaseId, outcome.owned, outcome.retained);
+    this.forgetDeleted(refreshed.leaseId, state);
+    retained.push(...(outcome.retained ?? []));
     if (outcome.halted) {
-      // The resource exists without our marker or with unowned cascades: never delete it.
+      // The server does not say it is ours, so it is never deleted on a lease id alone.
       // Keep the server ID and halt reason so the control plane can surface the lease for
       // operator attention instead of misreporting the relay as unreachable.
       await this.storage.delete(key);
@@ -2276,7 +3091,16 @@ export class LeaseLedger {
     if (outcome.retryAfterMs !== null) return outcome.retryAfterMs;
     await this.storage.delete(key);
     const receipt = await this.buildReceipt(id, refreshed, pack);
-    this.finish(refreshed, 'deleted', state.skipped.length, undefined, receipt);
+    const finalRetained = [...new Set([...storedItems(this.get(refreshed.leaseId)?.teardownRetained ?? null), ...retained])].sort();
+    // A server that went without the marker its create never wrote is named first: it is
+    // the proof a person reading the lease needs, not only where its volumes went.
+
+    const note = outcome.unownedServer
+      ? 'teardown_server_unproven'
+      : finalRetained.length
+        ? 'teardown_unowned_items'
+        : undefined;
+    this.finish(refreshed, 'deleted', state.skipped.length, note, receipt, finalRetained);
     return null;
   }
 
@@ -2322,9 +3146,53 @@ export class LeaseLedger {
     return { receipt, signature };
   }
 
+  /**
+   * The `kind:id` items of the stored teardown in flight: the dependency the recipe was
+   * taking through a delete when an attempt failed. A recipe's `forEach` delete counts only
+   * when its ownership check has settled that item's possession — a recorded own item
+   * (`owned`) or a recorded leave (`retained`) — so an item nobody proved yet is never
+   * named as the lease's.
+   */
+  // The stored teardown progress of an attempt is read synchronously from the same ledger the
+  // recipe just ran on (the alarm is one invocation), so a lease whose attempt failed still
+  // names the item that attempt was working on until the item's own delete settles.
+  private async dependencyItems(leaseId: string): Promise<string[]> {
+    const hash = this.packs.store.hashFor(leaseId);
+    const pack =
+      (hash === null ? undefined : this.packs.store.stored(hash)) ?? this.packs.current()?.pack;
+    const progress = await this.storage.get<TeardownState>('teardown:' + leaseId);
+    const item = progress?.items?.[progress.item];
+    if (!pack || !progress || item === undefined) return [];
+    const step = pack.teardown.steps[progress.step];
+    if (!step?.forEach) return [];
+    // The kind the recipe names an item with, by its guard's collection or its own route.
+    const guards = pack.teardown.guards ?? [];
+    const guard = guards
+      .map((candidate, index) => ({ candidate, index }))
+      .find(
+        ({ candidate }) =>
+          candidate.devicePointer !== undefined &&
+          candidate.serverIdPointer === step.forEach!.pointer,
+      );
+    const segment =
+      step.pathTemplate
+        .split('/')
+        .filter((part) => part && !part.startsWith('{'))
+        .at(-1) ?? '';
+    const kind = guard
+      ? guardKind(guard.candidate, guard.index)
+      : segment.replace(/[^a-z0-9_]/gi, '_').toLowerCase() || 'items';
+    const named = `${kind}:${item}`;
+    return (progress.owned ?? []).includes(named) || (progress.retained ?? []).includes(named)
+      ? [named]
+      : [];
+  }
+
   private async reap(row: LeaseRow, now: number) {
     this.repairPack(row);
-    const recovering = row.state === 'creating' && row.expiresAt > now;
+    // A `creating` lease whose TTL has passed is torn down like any other: the condition is
+    // the deadline read now, never one shared with a slower row of the same pass.
+    const recovering = row.state === 'creating' && row.expiresAt > this.clock.now();
     const delay = recovering
       ? recoveryMs
       : retryMs[Math.min(row.deleteAttempts, retryMs.length - 1)]!;
@@ -2352,6 +3220,21 @@ export class LeaseLedger {
     } catch (error) {
       if (!(error instanceof ProviderError)) throw error;
       const code = error.code;
+      // The answer that keeps failing never settles the lease: every pass stays `deleting`
+      // and is tried again. The step the attempt was working on is named by what it
+      // answered (a refused server delete, a refused absence read, a delete inside the
+      // recipe when the timing of its reads hid it), and the dependency the recipe was
+      // taking through a delete is carried into the row as it stands, so a lease that keeps
+      // failing names its item: its state, its next attempt and its prune time are left
+      // exactly as the attempt left them.
+      const inFlight = await this.dependencyItems(row.leaseId);
+      if (inFlight.length) {
+        this.sql.exec(
+          'UPDATE leases SET teardownRetained = ? WHERE leaseId = ?',
+          JSON.stringify([...new Set([...storedItems(row.teardownRetained), ...inFlight])].sort()),
+          row.leaseId,
+        );
+      }
       this.sql.exec(
         'UPDATE leases SET nextAttemptAt = ?, lastError = ?, lastErrorAt = ? WHERE leaseId = ?',
         this.clock.now() + delay,

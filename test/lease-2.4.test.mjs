@@ -192,13 +192,13 @@ async function active(worker, input) {
   return created.data.lease;
 }
 
-test('advertises the extension capability with the relay 2.4.0 protocol', async (t) => {
+test('advertises the extension capability with the current relay protocol', async (t) => {
   const worker = await fixture(t);
   const info = await worker.info();
   assert.equal(info.status, 200);
-  assert.equal(info.data.version, '2.4.0');
+  assert.equal(info.data.version, '2.5.0');
   // The capability is a header, so the signed body keeps its 1.x shape.
-  assert.equal(info.headers.get('x-monovps-lease-extend-seconds'), '604800');
+  assert.equal(info.headers.get('x-monovps-lease-extend-seconds'), '2592000');
   assert.equal(info.data.leaseExtendSeconds, undefined);
 });
 
@@ -308,7 +308,7 @@ test('an undo for a forward move this relay never applied is a no-op', async (t)
   // would subtract itself from the original deadline and reap the server early.
   const refused = await worker.send('POST', extendPath(input), {
     requestId: requestId(),
-    extendBySeconds: 7 * 24 * 60 * 60,
+    extendBySeconds: 30 * 24 * 60 * 60,
   });
   assert.equal(refused.status, 409);
   assert.equal(refused.data.error, 'lease_ttl');
@@ -425,7 +425,7 @@ test('refuses a move outside the advertised TTL window and a malformed body', as
   const created = await active(worker, input);
   const over = await worker.send('POST', extendPath(input), {
     requestId: requestId(),
-    extendBySeconds: 604_801,
+    extendBySeconds: 2_592_001,
   });
   assert.equal(over.status, 400);
   assert.equal(over.data.error, 'invalid_body');
@@ -463,7 +463,7 @@ test('refuses a move outside the advertised TTL window and a malformed body', as
   // A move that would push the deadline past the window the relay advertises is refused.
   const window = await worker.send('POST', extendPath(input), {
     requestId: requestId(),
-    extendBySeconds: 7 * 24 * 60 * 60 - 86_400 + 1,
+    extendBySeconds: 30 * 24 * 60 * 60 - 86_400 + 1,
   });
   assert.equal(window.status, 409);
   assert.equal(window.data.error, 'lease_ttl');

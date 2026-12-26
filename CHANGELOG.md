@@ -1,5 +1,88 @@
 # Changelog
 
+## 2.5.0
+
+**Release order.** Publish Relay 2.5.0 FIRST, then deploy the PoolFuse API that ships the packs
+naming it. A 2.5.0 relay parses every pack the released API shipped (main's 31, measured by
+each release's own schema in `relay-pack-schema-matrix.test.ts`), so it serves each customer's
+existing pack unchanged while the API is still old. The other order hands a 2.4.0 relay a
+1.2.0 pack it refuses as `relay_pack_invalid` and a live lease it can no longer read.
+
+- **Account identity.** A pack may declare `runtime.accountIdentity`: the one collection
+  that states which cloud account the relay holds. The signed `GET /v1/relay/account`
+  answers `{ "account": { "id", "organization_id"? } }` and nothing else from that read.
+  It takes no query or body. With a match field exactly one row must match; without one
+  the list must be non-empty and every row must state the same account. Otherwise the
+  answer is `502 provider_identity_unavailable`, or `409 account_organization_required`
+  when the pack needs `ACCOUNT_ORGANIZATION` and it is unset.
+- `rows: "document"` declares that the answer is ONE account document, which is the one
+  row (`GET /v4/account` answers `{euuid, …}` itself, `GET /v2/organization` answers
+  `{id, …}`). A list answered where a document is declared is refused, and a document where
+  a list is declared is refused; a document declaration carries no `listPointer` path and
+  no `matchField`. Only the declared id leaves the relay: never a name, an e-mail or a
+  balance from the same document.
+- An image check may certify a CAPABILITY (`imageChecks[].contains`): the row's field is an
+  array and must carry the value (`capabilities: ["cloud-init", …]`). A lease whose whole
+  guest setup is cloud-init is refused before it buys anything when the image cannot run it.
+- The packs that moved to a new version for this release declare the member they need and
+  require Relay 2.5.0. Every pack a released version published keeps that version and its
+  EXACT bytes (brightbox, cloudscale, gandi, vultr and ibm at 1.1.0, leafcloud at 1.2.0), so
+  a relay on any of them keeps serving its pack, and `released-packs` in
+  `scripts/relay-release` fails a release that changes them. A cloud whose pack needs
+  `runtime.accountIdentity` gets it in a NEW pack version, not in released bytes.
+- **Upgrade the relay before installing the 1.2.0 pack, or before PLACING a lease on a cloud
+  whose pack now needs 2.5.0.** A relay older than 2.5.0 refuses this release's 1.2.0 packs
+  as `relay_pack_invalid`, because a release that predates `rules.createAllocation` cannot
+  enforce it. A customer's first step is therefore the relay, not the pack: the setup
+  (`GET /v1/byok/relay-pack` `minimumRelayVersion`), the dashboard and the CLI offer the
+  1.2.0 pack only to a relay reporting 2.5.0, and tell an older relay to update first.
+  **A relay that holds a pack keeps serving it,** and this control plane never pushes a pack
+  or rewrites the one a relay has: a connection on a released relay (2.3.0, 2.4.0) with its
+  own 1.1.0 pack connects, creates, reads, extends and deletes as before, because the pack it
+  holds is the one the control plane serves it. What changes is only what a NEW setup
+  offers: the clouds whose pack moved are offered their 1.2.0 pack to a 2.5.0 relay alone.
+
+- **A refused create is proven absent.** When the provider refuses a create with a readable
+  `400`, `401`, `403`, `404` or `422`, no placement was accepted and the lease's marker
+  lookup finds nothing, the `failed` lease carries `absenceConfirmedAt`. Timeouts, `5xx`,
+  unreadable bodies and any accepted placement never do. `DELETE` on a `failed` lease that
+  is still unproven looks the marker up again.
+- **A teardown that leaves an item behind names the ITEM.** A guard row's own id is the
+  item a customer must look for (`/id` when the pack declares no `idPointer`: a Linode
+  volume, a Vultr block or reserved IP, an IBM floating IP). Relay 2.5.0 reported the
+  server's id in its place (`volumes:<instance>`), which names nothing the customer can
+  find. A guard row that states no own id is refused (`provider_response`) and the teardown
+  retries instead of naming a wrong item.
+- **A lease Relay 2.3.0/2.4.0 left `active` is still deleted after the upgrade.** TTL and
+  `DELETE` write `deleting` before a teardown reads the row, so the teardown could not see
+  that the row was `active`: a server that had lost its lease tag halted as
+  `teardown_ownership_lost` and kept running. The proof is now recorded when the ledger
+  opens, so such a server is deleted at its TTL or on `DELETE`. A lease those versions
+  already marked `needs_attention` is not retried: check it in the cloud console by hand.
+- **Refusals stored before the upgrade stay unproven.** Relay 2.4.0 did not record whether a
+  refusal body was readable, so 2.5.0 treats every one as unreadable: those `failed` leases
+  are never certified absent, by `DELETE` or otherwise. Check them in the cloud console.
+- **A refused post-create step tears the server down.** A readable `400`, `401`, `403` or
+  `422` to a step such as the power-on deletes the server with the lease's recipe; the
+  lease ends `deleted` once that proves it gone, never `active`.
+- **A lease with post-create steps is `active` only when every step finished.** A step that
+  answers anything else (a `5xx`, `429`, `404`, `409`, `412`), a lost answer or a relay
+  restart leaves the lease `creating`; recovery then deletes the server with the lease's
+  recipe instead of adopting it. The steps are never re-run. After the upgrade, an `active`
+  lease stays `active`, and a lease still `creating` on such a pack is deleted. Packs without
+  post-create steps adopt a found server as before. A volume that the Scaleway volume-tag
+  step never marked is not deleted (`teardown_unowned_items`): delete it in the console.
+- **A create a provider's operation refuses is a refusal, not an unknown.** Some providers
+  answer a create with an operation and report the refusal on it, in an answer whose own
+  status is `200`. A pack may now declare `lease.createFollowUp.operationErrorPointer`,
+  and `operationErrorCodePointer` with `lease.operationErrors`
+  rows; a settled (`DONE`-with-error) operation is definitive whatever status it carries,
+  and its refusal is that placement's outcome: the next approved placement is tried, and
+  with none left the lease is failed and, when the marker lookup agrees nothing exists,
+  proven absent. A settled operation whose code no row names, or that states no code, keeps the lease `creating` (`create_outcome_unknown`) for the reaper's absence
+  proof. A synchronous `5xx` is still ambiguous: `rules.createErrors` only names `4xx`.
+  A pack that declares neither behaves exactly as before.
+
 ## 2.4.0
 
 - **Signed lease extension.** `POST /v1/monovps/leases/{leaseId}/extend { requestId,

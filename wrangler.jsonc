@@ -19,7 +19,7 @@
     "MAX_VOLUMES": "5",
     "MAX_VOLUME_GB": "500",
     "LEASE_MIN_TTL_SECONDS": "300",
-    "LEASE_MAX_TTL_SECONDS": "604800",
+    "LEASE_MAX_TTL_SECONDS": "2592000",
     // Lease-only is the default. Set false (and MAX_PERSISTENT) to manage persistent servers.
     "LEASE_ONLY": "true",
     // Signed deadline extensions move this relay's own teardown alarm; on by default.

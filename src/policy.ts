@@ -1,6 +1,6 @@
 import { canonicalJson, type Guardrails } from './protocol';
 import type { PolicyPack } from './packs/schema';
-import { pointer, pointerKey } from './pointer';
+import { pointer, pointerKey, pointerTail } from './pointer';
 
 /**
  * Write `value` at an RFC 6901 pointer, creating the plain objects the path needs. Only
@@ -147,7 +147,17 @@ function nestedPointers(pack: PolicyPack): string[] {
     rules.imageField,
     rules.backupsField,
     rules.sshKeysField,
-    ...rules.networkFields,
+    // The network block itself and every field the pack names there, all absolute pointers:
+    // a pack whose `networkFields` names the block (`/security-groups`) closes each entry to
+    // the fields it declares beside it (`/security-groups/id`), and one whose block is a
+    // rule field closes that field. A block that is itself declared among `networkFields`
+    // carries its members as they are; every member the pack declares is closed beneath it.
+    ...(rules.networkFields.some((field) => field === rules.networkField)
+      ? [rules.networkField]
+      : rules.networkFields),
+    ...rules.networkFields.flatMap((field) =>
+      field === rules.networkField ? [] : [`${rules.networkField}${field}`],
+    ),
     ...(devices
       ? [devices.pointer, ...devices.fields.map((field) => devices.pointer + field)]
       : []),
@@ -348,6 +358,38 @@ export function accountOrganization(env: { ACCOUNT_ORGANIZATION?: string }): str
 }
 
 /**
+ * The exact query a pack's account read declares, with `{organization}` filled from the
+ * operator env and `{region}` (when the caller passes one) from the lease's own placement.
+ * A declared value carries no other placeholder, so a pack cannot address anything but the
+ * operator's own organization. `null` when the organization is absent or malformed, or a
+ * region is named and none is allowed, which makes the lookup fail closed.
+ */
+export function placementSearch(
+  query: Record<string, string> | undefined,
+  env: { ACCOUNT_ORGANIZATION?: string },
+  region?: string | null,
+): string | null {
+  const rendered: Array<[string, string]> = [];
+  for (const [key, template] of Object.entries(query ?? {})) {
+    let value = template;
+    const organization = value.split('{organization}');
+    if (organization.length > 1) {
+      if (organization.length !== 2) return null;
+      const account = accountOrganization(env);
+      if (account === null) return null;
+      value = `${organization[0]}${account}${organization[1]}`;
+    }
+    if (value.includes('{region}')) {
+      if (typeof region !== 'string' || !regionValue.test(region)) return null;
+      value = value.split('{region}').join(region);
+    }
+    if (/[{}]/.test(value)) return null;
+    rendered.push([key, value]);
+  }
+  return rendered.length ? `?${new URLSearchParams(rendered).toString()}` : '';
+}
+
+/**
  * The exact query a pack's default-project route declares, with `{organization}` filled
  * from the operator env. A declared value carries no other placeholder, so a pack cannot
  * address anything but the operator's own organization. `null` when the organization is
@@ -357,19 +399,265 @@ export function defaultProjectSearch(
   project: NonNullable<PolicyPack['rules']['defaultProject']>,
   env: { ACCOUNT_ORGANIZATION?: string },
 ): string | null {
-  const rendered: Array<[string, string]> = [];
-  for (const [key, template] of Object.entries(project.query ?? {})) {
-    const organization = template.split('{organization}');
-    if (organization.length === 1) {
-      rendered.push([key, template]);
-      continue;
-    }
-    if (organization.length !== 2) return null;
-    const value = accountOrganization(env);
-    if (value === null) return null;
-    rendered.push([key, `${organization[0]}${value}${organization[1]}`]);
+  return placementSearch(project.query, env);
+}
+
+/** The one route a pack-declared account identity is answered on. */
+export const accountIdentityRoute = '/v1/relay/account';
+
+/**
+ * The query of a pack's identity read, with its placeholders filled from this relay's own
+ * configuration, or null when the relay cannot fill one (then no read happens at all).
+ */
+export function accountIdentitySearch(
+  identity: NonNullable<PolicyPack['runtime']['accountIdentity']>,
+  env: { ACCOUNT_ORGANIZATION?: string },
+  region: string | undefined,
+): string | null {
+  const query = new URLSearchParams();
+  for (const [name, template] of Object.entries(identity.query)) {
+    let value = template;
+    if (value === '{region}') {
+      if (region === undefined) return null;
+      value = region;
+    } else if (value === '{organization}') {
+      const organization = accountOrganization(env);
+      if (organization === null) return null;
+      value = organization;
+    } else if (/[{}]/.test(value)) return null;
+    query.set(name, value);
   }
-  return rendered.length ? `?${new URLSearchParams(rendered).toString()}` : '';
+  const search = query.toString();
+  return search ? `?${search}` : '';
+}
+
+/** What a pack's account read states: the account id, and the principal a lease pins. */
+export type AccountStatement = {
+  id: string;
+  organization_id?: string;
+  projectId?: string;
+  projectDomainId?: string;
+};
+
+/**
+ * The rows a pack's identity read states, in the shape the pack declares. A pack that names
+ * `rows: 'document'` declares ONE account document, and that document is the one row; one
+ * that names `rows: 'single'` declares one document that WRAPS the account row at
+ * `listPointer` (`{account: {…}}`); every other pack names a row array. A list answered
+ * where a document is declared is refused, and so is a document where a list is declared:
+ * the pack's declaration decides the shape, never the answer, so a wrapped list
+ * (`{data: {euuid}}`) is not a document either.
+ */
+function identityRows(
+  identity: NonNullable<PolicyPack['runtime']['accountIdentity']>,
+  body: unknown,
+): unknown[] | null {
+  if (identity.rows === 'document') {
+    const document = pointer(body, identity.listPointer);
+    return record(document) ? [document] : null;
+  }
+  const rows = pointer(body, identity.listPointer);
+  if (identity.rows === 'single') {
+    const account = record(rows);
+    return account === null ? null : [account];
+  }
+  return Array.isArray(rows) ? rows : null;
+}
+
+/** A value an account statement may carry: the identity grammar every account ref shares. */
+const statementValue = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+/**
+ * The field name under which an organisation read from `organizationPointer` is stated, for
+ * the (older) pack declaration that names the row address and no template of its own.
+ */
+const organizationRowField = 'organizationRowId';
+
+/**
+ * A pack's fields, each read from the one selected row (every row must agree): the value,
+ * or `undefined` when any row omits it or the rows disagree.
+ */
+function identityFields(
+  identity: NonNullable<PolicyPack['runtime']['accountIdentity']>,
+  rows: unknown[],
+): Record<string, string | undefined> {
+  // A null prototype keeps a pack's own field name (`__proto__` included) an ordinary key
+  // of the record the templates are filled from.
+  const fields: Record<string, string | undefined> = Object.create(null);
+  // An organisation declared by row address alone (`organizationPointer`, no template) is
+  // read from the same one row, so both declarations state one account.
+  const addresses = {
+    ...identity.id.prefix,
+    ...(identity.organizationPointer === undefined || identity.id.organizationId !== undefined
+      ? {}
+      : { [organizationRowField]: identity.organizationPointer }),
+  };
+  for (const [name, at] of Object.entries(addresses)) {
+    const values = rows.map((row) => pointer(row, at));
+    const [first] = values;
+    fields[name] =
+      typeof first === 'string' && values.every((value) => value === first) ? first : undefined;
+  }
+  return fields;
+}
+
+/**
+ * A template the pack states the account with: literal text and one field per `{name}`
+ * (`civo:{accountId}` is `civo:` and the row's `accountId`). Literal text is the pack's own
+ * account namespace and never a value read from the cloud.
+ */
+function statementTemplate(
+  template: string,
+  fields: Record<string, string | undefined>,
+): string | null {
+  let out = '';
+  let at = 0;
+  for (const match of template.matchAll(/\{([A-Za-z][A-Za-z0-9]*)\}/g)) {
+    out += template.slice(at, match.index);
+    const value = fields[match[1]!];
+    if (value === undefined || !statementValue.test(value)) return null;
+    out += value;
+    at = match.index + match[0].length;
+  }
+  out += template.slice(at);
+  return statementValue.test(out) ? out : null;
+}
+
+/**
+ * The account a pack's `id` statement composes from the one selected row, or null when a
+ * field it names is missing or malformed. Two templates may be declared: the account id,
+ * and the project the lease pins (`/projectId`, `/projectDomainId`), which the vault path
+ * stores beside its own account ref and the lease submission forwards to the create.
+ */
+function identityStatement(
+  identity: NonNullable<PolicyPack['runtime']['accountIdentity']>,
+  rows: unknown[],
+): AccountStatement | null {
+  return identityStatementFrom(identity, identityFields(identity, rows));
+}
+
+/** One statement from the named fields (`{projectId: '…'}`) a pack's templates spell. */
+function identityStatementFrom(
+  identity: NonNullable<PolicyPack['runtime']['accountIdentity']>,
+  fields: Record<string, string | undefined>,
+): AccountStatement | null {
+  const id = statementTemplate(identity.id.id, fields);
+  if (id === null) return null;
+  const statement: AccountStatement = { id };
+  // The organisation is the pack's own template (`id.organizationId`). A pack that names
+  // only `organizationPointer` (its row address) states that row's value as the identity,
+  // and `identityFields` reads it under the name this template spells.
+  const organizationTemplate =
+    identity.id.organizationId ??
+    (identity.organizationPointer === undefined ? undefined : `{${organizationRowField}}`);
+  // A pack that declares the row the organisation sits on states one: a statement without
+  // it does not name the account that pack describes, so it is refused rather than trusted.
+  if (organizationTemplate === undefined && identity.organizationPointer !== undefined)
+    return null;
+  // The two facts a lease pins beside the account ref (Keystone's project and its domain)
+  // and the organisation Scaleway records beside its project are stated by the same answer,
+  // or the account is refused.
+  for (const [key, template] of Object.entries({
+    organization_id: organizationTemplate,
+    projectId: identity.id.projectId,
+    projectDomainId: identity.id.projectDomainId,
+  })) {
+    if (template === undefined) continue;
+    const value = statementTemplate(template, fields);
+    if (value === null) return null;
+    Object.assign(statement, { [key]: value });
+  }
+  // Two spellings of one fact state one account: the row the pack points at and the
+  // template that states it must agree, or the answer is ambiguous.
+  const organization = fields[organizationRowField];
+  if (
+    organization !== undefined &&
+    statement.organization_id !== undefined &&
+    organization !== statement.organization_id
+  )
+    return null;
+  return statement;
+}
+
+/**
+ * The account the pack states from the answer, or null when the answer does not state
+ * exactly one: a missing, empty, malformed or disagreeing answer is never an identity.
+ * Nothing else of any row leaves this function.
+ */
+export function accountIdentityFrom(
+  identity: NonNullable<PolicyPack['runtime']['accountIdentity']>,
+  body: unknown,
+): AccountStatement | null {
+  const rows = identityRows(identity, body);
+  if (rows === null) return null;
+  const selected =
+    identity.matchField === undefined
+      ? rows
+      : rows.filter((row) => pointer(row, identity.matchField!) === identity.matchEquals);
+  if (!selected.length || (identity.matchField !== undefined && selected.length !== 1))
+    return null;
+  return identityStatement(identity, selected);
+}
+
+/**
+ * The route a pack's account read names, with its `{projectId}` and `{sentinelId}`
+ * placeholders filled from the relay's own configuration (the project the pack is bound to,
+ * the operator's sentinel object). Null when the pack names one this relay cannot fill, so
+ * no read is made with a half-addressed route.
+ */
+export function accountIdentityPath(
+  identity: NonNullable<PolicyPack['runtime']['accountIdentity']>,
+  env: { ACCOUNT_ORGANIZATION?: string; SENTINEL_ID?: string },
+): string | null {
+  const path = identity.pathTemplate;
+  if (path === undefined) return null;
+  const project = identity.id.prefix.projectId ?? null;
+  const sentinel = identity.id.prefix.sentinelId ?? null;
+  const filled = accountIdentityTemplate(path, {
+    ...(project === null ? {} : { projectId: env.ACCOUNT_ORGANIZATION }),
+    ...(sentinel === null ? {} : { sentinelId: env.SENTINEL_ID }),
+  });
+  return filled !== null && !filled.includes('{') ? filled : null;
+}
+
+/**
+ * One account template (`civo:{accountId}`) filled from named values; null when one it
+ * names is missing or malformed.
+ */
+function accountIdentityTemplate(
+  template: string,
+  values: Record<string, string | undefined>,
+): string | null {
+  let out = '';
+  let at = 0;
+  for (const match of template.matchAll(/\{([A-Za-z][A-Za-z0-9]*)\}/g)) {
+    out += template.slice(at, match.index);
+    const value = values[match[1]!];
+    if (value === undefined) return null;
+    out += value;
+    at = match.index + match[0].length;
+  }
+  out += template.slice(at);
+  return out;
+}
+
+/**
+ * The account a pack states from the principal its credential already authenticates, with no
+ * cloud request. `token` is the access token the pack's own exchange just produced (an IBM
+ * IAM bearer, a Keystone subject token); `claims` is that token's own identity payload. Every
+ * field the pack's `id` templates name must be present, so a token that does not state the
+ * account is a refusal, never a default.
+ */
+export function principalAccountIdentity(
+  identity: NonNullable<PolicyPack['runtime']['accountIdentity']>,
+  principal: { fields: Record<string, string | undefined> },
+): AccountStatement | null {
+  // Every pointer the pack names must state a value on the principal; one that does not is
+  // a refusal, never a default. The statement is then composed from the principal exactly
+  // as from a row (`prefix` points into the principal's own records).
+  const fields = principal.fields;
+  if (Object.values(fields).some((value) => value === undefined)) return null;
+  return identityStatementFrom(identity, fields);
 }
 
 /**
@@ -431,6 +719,53 @@ export const samePath = (left: string, right: string) =>
 
 /** The one name a lease gives its server; a name marker compares against exactly this. */
 export const leaseServerName = (leaseId: string) => 'mcbp-lease-' + leaseId.slice(1);
+/** Safe owner-digest name formats: `mcbp-<ownerDigest12>-<leaseId>` (with or without leading `l`). */
+export const ownerLeaseNamePattern = /^mcbp-([a-f0-9]{12})-l([a-f0-9]{31})$/;
+export const ownerLeaseNameNoLPattern = /^mcbp-([a-f0-9]{12})-([a-f0-9]{31})$/;
+const legacyLeaseNamePattern = /^mcbp-lease-([a-f0-9]{31})$/;
+const coNamedDiskSuffixPattern = /^(?:boot|disk|os|vol-[0-9]{1,4}|[0-9]{1,4})$/;
+
+/**
+ * Extract the canonical 32-char `l<31 hex>` lease ID from a safe lease server name
+ * (`mcbp-lease-<31 hex>` or `mcbp-<ownerDigest12>-<leaseId>`), or null if unmatched.
+ */
+export function extractLeaseIdFromName(value: string): string | null {
+  const legacy = legacyLeaseNamePattern.exec(value);
+  if (legacy) return 'l' + legacy[1]!;
+  const owned = ownerLeaseNamePattern.exec(value);
+  if (owned) return 'l' + owned[2]!;
+  const ownedNoL = ownerLeaseNameNoLPattern.exec(value);
+  if (ownedNoL) return 'l' + ownedNoL[2]!;
+  return null;
+}
+
+/**
+ * Whether `value` is a safe lease server name. When `leaseId` is given, compares the
+ * extracted lease ID strictly (never a prefix match) so a longer name cannot impersonate
+ * another server. When `leaseId` is omitted, checks for a relay-shaped prefix.
+ */
+export function matchesLeaseName(value: string, leaseId?: string): boolean {
+  if (leaseId === undefined)
+    return value.startsWith('mcbp-lease-') || /^mcbp-[a-f0-9]{12}-l?[a-f0-9]{31}$/.test(value);
+  return extractLeaseIdFromName(value) === leaseId;
+}
+
+/**
+ * Whether a non-server dependency (e.g. a co-named boot disk) matches the owning lease:
+ * exact lease name OR `<leaseName>-<boot|disk|os|vol-<n>|<n>>`.
+ */
+export function coNamedDiskMatchesLease(value: string, leaseId: string): boolean {
+  if (matchesLeaseName(value, leaseId)) return true;
+  const legacyBase = leaseServerName(leaseId);
+  if (value.startsWith(legacyBase + '-')) {
+    return coNamedDiskSuffixPattern.test(value.slice(legacyBase.length + 1));
+  }
+  const ownedMatch = /^mcbp-[a-f0-9]{12}-l?([a-f0-9]{31})-(.+)$/.exec(value);
+  if (ownedMatch && 'l' + ownedMatch[1]! === leaseId) {
+    return coNamedDiskSuffixPattern.test(ownedMatch[2]!);
+  }
+  return false;
+}
 export const keyPath = (pack: PolicyPack) => pack.rules.keyPath;
 export const volumePath = (pack: PolicyPack) => pack.rules.volumePath;
 
@@ -767,9 +1102,53 @@ export function pinnedQuery(pack: PolicyPack, path: string, search: string): boo
   });
 }
 
+/**
+ * The item id of a path that is one guarded item's own document read, or null. Each guard
+ * names its read with `{item}`; every other character is literal.
+ */
+export function guardedItemId(pack: PolicyPack, path: string): string | null {
+  for (const guard of pack.teardown.guards ?? []) {
+    const item = guardItemId(guard, path, pack);
+    if (item !== null) return item;
+  }
+  return null;
+}
+
+/** Whether one guard's own read path addresses this exact item. */
+export function guardPathMatches(
+  guard: NonNullable<PolicyPack['teardown']['guards']>[number],
+  item: string,
+  pack: PolicyPack,
+): boolean {
+  return guardItemId(guard, (guard.ownership?.pathTemplate ?? '').replace('{item}', item), pack) === item;
+}
+
+function guardItemId(
+  guard: NonNullable<PolicyPack['teardown']['guards']>[number],
+  path: string,
+  pack: PolicyPack,
+): string | null {
+  const pattern = guard.ownership?.pathTemplate;
+  if (pattern === undefined) return null;
+  const [before, after, ...rest] = pattern.split('{item}');
+  if (after === undefined || rest.length > 0) return null;
+  const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // `volumeId` names the identifier SHAPE ('numeric' or 'uuid'), not a regular expression.
+  const identifier = pack.rules.volumeId === 'numeric' ? id : uuid;
+  const match = new RegExp(`^${escape(before ?? '')}(${identifier})${escape(after)}$`).exec(path);
+  return match ? match[1]! : null;
+}
+
 export function rule(pack: PolicyPack, method: string, path: string) {
   const firewall = firewallRule(pack, method, path);
   if (firewall) return firewall;
+  // A guarded item's own document read, in the exact form the pack declares it. The pack
+  // names the path with `{item}`, never the relay, and this read is how the teardown
+  // proves a volume or address riding a server delete is the lease's own.
+  if (method === 'GET') {
+    const guarded = guardedItemId(pack, path);
+    if (guarded !== null) return { kind: 'guardedItem', id: guarded } as const;
+  }
   const base = serverPath(pack);
   const keys = keyPath(pack);
   const volumes = volumePath(pack);
@@ -818,12 +1197,14 @@ export function rule(pack: PolicyPack, method: string, path: string) {
     return { kind: 'deleteKey' } as const;
   if (method === 'DELETE' && server && path === `${base}/${server[1]}`)
     return { kind: 'delete', server: server[1]! } as const;
-  if (method === 'POST' && server && path.includes('/actions/'))
-    return pack.rules.actionStyle === 'path'
-      ? ({ kind: 'action', server: server[1]!, action: server[2] } as const)
-      : null;
+  if (pack.rules.actionStyle === 'path' && method === 'POST' && server && path.includes('/actions/'))
+    return { kind: 'action', server: server[1]!, action: server[2] } as const;
   if (method === 'POST' && pack.rules.actionStyle === 'body' && server && path.endsWith('/actions'))
     return { kind: 'action', server: server[1]!, action: undefined } as const;
+  // A verb a pack declares itself (`policy.serverAction[].method`/`.subpath`) is every
+  // style's route for that verb, `path` and `body` included, so this runs for all four:
+  // a `body` pack may answer `PUT …/{id}/start`. Only `direct-path` also gets the default
+  // (`POST …/{id}/{command}`).
   return directActionRule(pack, method, path);
 }
 
@@ -837,14 +1218,20 @@ function directActionRule(pack: PolicyPack, method: string, path: string) {
   const identifiers = new RegExp(`^(?:${pack.lease.serverIdPattern})$`);
   for (const action of pack.policy.serverAction) {
     const suffix = action.subpath ?? `/actions/${action.command}`;
+    // The generic `/actions/{command}` suffix belongs to the `path`/`body` styles, which
+    // serve it above; `direct-path` and `none` name every verb the provider documents in
+    // this list itself, so a generic path is never theirs.
+    if (action.subpath === undefined && pack.rules.actionStyle !== 'path') continue;
     if (!path.startsWith(`${base}/`) || !path.endsWith(suffix)) continue;
     const id = path.slice(base.length + 1, path.length - suffix.length);
     if (!identifiers.test(id)) continue;
     if ((action.method ?? 'POST') !== method) continue;
     return { kind: 'action', server: id, action: action.command } as const;
   }
+  // `POST ${serverPath}/${id}/${command}`: the verb itself follows the id. This default
+  // belongs to `direct-path` and nothing else (a `path`/`body`/`none` pack names every
+  // verb itself); a generic `/actions/...` path matches no segment and stays unserved.
   if (pack.rules.actionStyle !== 'direct-path' || method !== 'POST') return null;
-  // `POST ${serverPath}/${id}/${command}`: the verb itself follows the id.
   const match = new RegExp(`^${base}/(${pack.lease.serverIdPattern})/([a-z_]+)$`).exec(path);
   return match ? ({ kind: 'action', server: match[1]!, action: match[2]! } as const) : null;
 }
@@ -1119,16 +1506,348 @@ function acceptSshKeys(rules: PolicyPack['rules'], sshKeys: unknown): boolean {
   });
 }
 
+/** The catalog row a native plan id resolved to (only the members the pack declares). */
+export type PlanValue = Record<string, unknown>;
 /**
- * The plan an operator's allow-list names, read from the value a create sends. A provider
- * that addresses a plan by a composed path (`zones/<zone>/machineTypes/<type>`) is declared
+ * The pack's own declaration of where a plan's public spelling sits and how its catalog row
+ * spells it. Every pointer is absolute; nothing here is a provider name or a field the relay
+ * guesses, so a pack that names them decides the wire entirely.
+ *
+ * A body names the plan either as ONE scalar at `planPublicField` (`standard.tiny`) or as one
+ * record whose `id` is that spelling and whose `name`/`size` are the row's own tokens; the
+ * row's tokens are read from the fields the pack declares, either the catalog's own two
+ * fields (`sizeField`/`matchField`) or its `separator` over them.
+ */
+export type PlanValueFields = {
+  planValueIdField?: string | undefined;
+  planPublicField?: string | undefined;
+  planRowIdField?: string | undefined;
+  planValueNameField?: string | undefined;
+  planValueSizeField?: string | undefined;
+  planCatalog?: {
+    idField: string;
+    matchField: string;
+    sizeField?: string | undefined;
+    separator?: string | undefined;
+  } | undefined;
+};
+
+/** The leaf field name a pointer names (`/family` → `family`); a top-level one is the key. */
+function planLeaf(path: string): string {
+  return pointerTail(path) ?? path;
+}
+
+/**
+ * The catalog row fields that spell a plan's two tokens. A pack that declares
+ * `planValueNameField`/`planValueSizeField` names the row's own `family`/`size`; one that
+ * declares a `separator` names `matchField` and the catalog's `sizeField` beside it. Null
+ * for a pack that declares neither, which then has no second token to compare.
+ */
+function planTokens(
+  rules: PlanValueFields,
+): { name: string; size: string; separator: string } | null {
+  const catalog = rules.planCatalog;
+  const nameField = rules.planValueNameField;
+  const sizeField = rules.planValueSizeField;
+  if (catalog === undefined) return null;
+  if (nameField !== undefined && sizeField !== undefined)
+    return { name: nameField, size: sizeField, separator: '.' };
+  if (catalog.sizeField !== undefined && catalog.separator !== undefined)
+    return { name: catalog.matchField, size: catalog.sizeField, separator: catalog.separator };
+  return null;
+}
+
+/**
+ * The public plan a create body names, or null when it cannot be proven. A body that carries
+ * a native id the catalog does not publish (`instance-type.id`, a UUID) is resolved through
+ * the catalog row the caller read, whose two declared fields spell the public plan
+ * (`standard` + `tiny` = `standard.tiny`). The native id is never itself read as a public
+ * plan: without a row that states this exact id, the comparison fails closed.
+ *
+ * The plan the caller named is carried in the body in one of two documented spellings: one
+ * scalar at `planPublicField` (`standard.tiny`), or one record there whose `id` is that
+ * spelling and whose `name`/`size` are the row's own tokens. Either spelling must agree with
+ * the row, and the row decides which one the relay reads back.
+ */
+export function publicPlan(
+  rules: PlanValueFields,
+  body: Record<string, unknown>,
+  row: PlanValue | null | undefined,
+): string | null {
+  const idField = rules.planValueIdField;
+  const publicField = rules.planPublicField;
+  const rowIdField = rules.planRowIdField;
+  const tokens = planTokens(rules);
+  if (idField === undefined || publicField === undefined || rowIdField === undefined || tokens === null)
+    return null;
+  const id = pointer(body, idField);
+  if (row === null || row === undefined || typeof id !== 'string' || pointer(row, rowIdField) !== id)
+    return null;
+  const name = pointer(row, tokens.name);
+  const size = pointer(row, tokens.size);
+  if (typeof name !== 'string' || name.length === 0 || typeof size !== 'string' || size.length === 0)
+    return null;
+  const spelled = `${name}${tokens.separator}${size}`;
+  const raw = pointer(body, publicField);
+  if (typeof raw === 'string') return raw === spelled ? spelled : null;
+  const stated = record(raw);
+  if (stated === null) return null;
+  // A record spells its own `id` (the plan the caller named) and the row's two tokens under
+  // the row's own names (`family`, `size`), so the two spellings can never disagree.
+  if (stated.id !== spelled) return null;
+  return stated[planLeaf(tokens.name)] === name && stated[planLeaf(tokens.size)] === size
+    ? spelled
+    : null;
+}
+
+/**
+ * Remove the field that only explains the plan (`rules.planPublicField`) from an admitted
+ * create body, so the provider receives exactly the members it documents. A no-op for every
+ * pack that declares no such field.
+ */
+export function stripPublicPlan(pack: PolicyPack, body: Record<string, unknown>) {
+  const key = pack.rules.planPublicField;
+  if (key === undefined) return;
+  const name = pointerKey(key);
+  if (name !== null) delete body[name];
+}
+
+/**
+ * Enforce the pack's `createAllocation` rule on a lease create and fill the one value the
+ * relay itself supplies. A create must allocate the objects it is priced for and never
+ * name one that already exists: a volume id, a snapshot to restore, an address, a network
+ * or an image that a later teardown could delete (or that someone else already owns) is
+ * exactly the adoption this refuses, before any provider call. `absent` fields must not be
+ * sent; `fixed` fields must carry the pack's value; `fill` fields may be omitted or state
+ * only an allowed placeholder, and the `{name}`-based default is written when missing.
+ *
+ * The function mutates `body` only by filling a `fill` field. It returns false when the
+ * body cannot obey the rule, so the caller refuses it as `create_guardrails`.
+ */
+export function applyCreateAllocation(
+  pack: PolicyPack,
+  body: Record<string, unknown>,
+  resolved: Record<string, string | null | undefined> = {},
+) {
+  const rule = pack.rules.createAllocation;
+  if (!rule) return true;
+  // ALLOW-LIST. Every nested group a create can allocate into (a volume map, a device list,
+  // an address object) holds exactly the fields the pack template spells for it: a group
+  // field a template names is admitted, every other field of a group the body sends is
+  // refused. That closes a create that carries an allocation field under a spelling no
+  // `absent` rule names, while a create the pack itself composes is always admitted.
+  const { groups, groupKeys } = templateGroups(pack.rules.createTemplate);
+  for (const [key, value] of Object.entries(body)) {
+    const allowed = groups.get(key);
+    if (allowed === undefined) continue;
+    if (!groupAllowed(value, allowed)) return false;
+    // The group's own shape is the template's: as many entries as it spells (a boot volume
+    // map spells `0` and only `0`), so a second device key is a second device.
+    const limit = groupKeys.get(key);
+    if (limit !== undefined && Object.keys(value as Record<string, unknown>).length > limit)
+      return false;
+  }
+  for (const field of rule.absent ?? []) {
+    if (allocationMatches(body, field).length > 0) return false;
+  }
+  for (const entry of rule.fixed ?? []) {
+    // A fixed field is what the create may state, not what it must send: every value it
+    // holds must be the one the pack states, and a field the pack can default stays absent.
+    // A create that adds a second device with another type still carries a wrong value.
+    if (allocationMatches(body, entry.field).some((value) => !sameScalar(value, entry.equals)))
+      return false;
+  }
+  for (const entry of rule.fill ?? []) {
+    const key = allocationKey(body, entry.field);
+    if (key === null) return false;
+    const placeholder = entry.placeholder ?? '{name}';
+    const derived = allocationValue(pack, body, placeholder);
+    const value = key.object[key.leaf];
+    if (value === undefined) {
+      key.object[key.leaf] = derived;
+      continue;
+    }
+    // A stated value must be the one the placeholder derives from THIS body — the value
+    // the pack's own template writes — or the placeholder itself when a control-plane
+    // build predates the fill. Anything else is an id the caller chose.
+    if (typeof value !== 'string' || (value !== placeholder && value !== derived)) return false;
+    key.object[key.leaf] = derived;
+  }
+  for (const entry of rule.pinned ?? []) {
+    const expected = resolved[entry.from];
+    // A value the relay cannot prove is a refusal: a create never names an object the
+    // relay did not resolve itself.
+    if (typeof expected !== 'string' || expected.length === 0) return false;
+    const values = allocationMatches(body, entry.field);
+    if (values.some((value) => value !== expected)) return false;
+    if (values.length === 0) {
+      const key = allocationKey(body, entry.field);
+      if (key === null) return false;
+      key.object[key.leaf] = expected;
+    }
+  }
+  return true;
+}
+
+/**
+ * The fields a create template spells inside each nested group: one entry per top-level
+ * key whose template value is an object (a volume map, a device list). A group's own
+ * template is walked one level deep, so the members it spells are the ones admitted.
+ */
+function templateGroups(template: Record<string, unknown> | undefined): {
+  groups: Map<string, Set<string>>;
+  /** How many entries the template spells for each group. */
+  groupKeys: Map<string, number>;
+} {
+  const groups = new Map<string, Set<string>>();
+  const groupKeys = new Map<string, number>();
+  if (!template) return { groups, groupKeys };
+  for (const [key, value] of Object.entries(template)) {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) continue;
+    const fields = new Set<string>();
+    for (const member of Object.values(value as Record<string, unknown>)) {
+      if (member === null || typeof member !== 'object' || Array.isArray(member)) continue;
+      for (const field of Object.keys(member as Record<string, unknown>)) fields.add(field);
+    }
+    // A group whose template spells no member (a device list the composer builds item by
+    // item) is not closed here: there is no template member to compare against, and the
+    // pack's own `createAllocation` rules are what bound it.
+    if (fields.size > 0) {
+      groups.set(key, fields);
+      groupKeys.set(key, Object.keys(value as Record<string, unknown>).length);
+    }
+  }
+  return { groups, groupKeys };
+}
+
+/**
+ * Whether a create's nested group carries only the fields the template spells for it, in
+ * each of its entries. A group that is not the shape the template spells (not an object, or
+ * holding a member that is not an object) is refused, never read as an empty group.
+ */
+function groupAllowed(value: unknown, allowed: ReadonlySet<string>) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  return Object.values(value as Record<string, unknown>).every(
+    (entry) =>
+      entry !== null &&
+      typeof entry === 'object' &&
+      !Array.isArray(entry) &&
+      Object.keys(entry as Record<string, unknown>).every((field) => allowed.has(field)),
+  );
+}
+
+/** Whether a create value is the scalar the rule states (numbers compared by value). */
+function sameScalar(value: unknown, expected: unknown) {
+  if (typeof expected === 'number' && typeof value === 'number') return value === expected;
+  return value === expected;
+}
+
+/**
+ * Every value an allocation pointer reads from the body. A `*` segment matches each
+ * device key, so a rule states what the create carries without naming one device.
+ */
+function allocationMatches(body: Record<string, unknown>, field: string): unknown[] {
+  const keys = field.slice(1).split('/');
+  let current: unknown[] = [body];
+  for (const key of keys) {
+    const next: unknown[] = [];
+    for (const item of current) {
+      const row = record(item);
+      if (!row) continue;
+      if (key === '*') next.push(...Object.values(row));
+      else if (Object.hasOwn(row, key)) next.push(row[key]);
+    }
+    current = next;
+  }
+  return current;
+}
+
+/** The direct object child a fill field addresses, and its last key. */
+function allocationKey(
+  body: Record<string, unknown>,
+  field: string,
+): { object: Record<string, unknown>; leaf: string } | null {
+  if (!field.startsWith('/')) return null;
+  const keys = field.slice(1).split('/');
+  // A fill field addresses one object, so a wildcard there would be ambiguous.
+  if (keys.some((key) => key === '' || key === '*' || key.includes('~'))) return null;
+  let object = body;
+  for (const key of keys.slice(0, -1)) {
+    const next = record(object[key]);
+    if (!next) return null;
+    object = next;
+  }
+  return { object, leaf: keys[keys.length - 1]! };
+}
+
+/** Resolve one allowed placeholder from the lease's own values, never from the caller. */
+function allocationValue(
+  pack: PolicyPack,
+  body: Record<string, unknown>,
+  template: string,
+): string {
+  if (template === '{name}') {
+    const name = createName(pack, body);
+    if (typeof name !== 'string') throw new Error('allocation_name');
+    return name;
+  }
+  const suffix = /^\{name\}(-[a-z0-9]{1,32})$/.exec(template);
+  if (suffix) {
+    const name = createName(pack, body);
+    if (typeof name !== 'string') throw new Error('allocation_name');
+    return name + suffix[1]!;
+  }
+  const lease = leaseIdOf(pack, body);
+  const owner = markerLabels(pack, body)?.[pack.rules.ownerKey ?? ''];
+  switch (template) {
+    case '{leaseName}':
+      return 'mcbp-lease-' + (lease ?? '');
+    case '{lease}':
+      if (lease === null) throw new Error('allocation_lease');
+      return lease;
+    case '{owner}':
+      if (typeof owner !== 'string') throw new Error('allocation_owner');
+      return owner;
+    default:
+      throw new Error('allocation_placeholder');
+  }
+}
+
+/** The lease id a create carries in its own marker, or null when it names none. */
+function leaseIdOf(pack: PolicyPack, body: Record<string, unknown>): string | null {
+  if (pack.lease.marker === 'name') {
+    const name = createName(pack, body);
+    if (typeof name !== 'string') return null;
+    const extracted = extractLeaseIdFromName(name);
+    if (extracted !== null) return extracted;
+    const prefix = pack.rules.ownershipNamePrefix;
+    if (typeof prefix !== 'string' || !name.startsWith(prefix)) return null;
+    return name.slice(prefix.length);
+  }
+  if (pack.lease.marker !== 'tags') return null;
+  const tags = tagList(pack, body);
+  if (tags === null) return null;
+  const values = tags
+    .filter((tag): tag is string => typeof tag === 'string' && tag.startsWith(leaseMarkerKey + ':'))
+    .map((tag) => tag.slice(leaseMarkerKey.length + 1));
+  return values.length === 1 ? values[0]! : null;
+}
+
+/**
+ * The plan an operator's allow-list names, read from the value a create sends. A provider * that addresses a plan by a composed path (`zones/<zone>/machineTypes/<type>`) is declared
  * with `rules.planValuePrefix`, which is stripped here so the bare plan remains the one
  * spelling the allow-list carries.
  */
 export function planForAllowList(
-  rules: Pick<PolicyPack['rules'], 'planValuePrefix'>,
+  rules: {
+    planValuePrefix?: string | undefined;
+    planValueIdField?: string | undefined;
+  },
   plan: string,
+  planValue?: string | null,
 ): string {
+  // A pack that reads the plan back from a catalog row compares that public spelling.
+  if (rules.planValueIdField !== undefined) return planValue ?? '';
   const prefix = rules.planValuePrefix;
   if (prefix !== undefined && prefix.length > 0 && plan.startsWith(prefix))
     return plan.slice(prefix.length);
@@ -1140,19 +1859,35 @@ export function planForAllowList(
  * pack's own prefix in front of it.
  */
 export function planAllowed(
-  rules: Pick<PolicyPack['rules'], 'planValuePrefix'>,
+  rules: {
+    planValuePrefix?: string | undefined;
+    planValueIdField?: string | undefined;
+  },
   allowed: readonly string[],
   plan: string,
+  planValue?: string | null,
 ): boolean {
-  if (allowed.includes(planForAllowList(rules, plan))) return true;
+  if (allowed.includes(planForAllowList(rules, plan, planValue))) return true;
+  if (rules.planValueIdField !== undefined) return false;
   const prefix = rules.planValuePrefix;
   return prefix !== undefined && prefix.length > 0 && allowed.some((name) => prefix + name === plan);
 }
 
+/**
+ * `planRow` is the catalog row a pack that names a plan by a native id (`planValueIdField`)
+ * read for this body: without it such a create is refused, never read as free of a plan.
+ */
 export function acceptCreate(
   pack: PolicyPack,
   body: Record<string, unknown>,
   limits: Guardrails,
+  planRow?: PlanValue | null,
+  /**
+   * The placement the relay itself read with its own credential, for the fields a create
+   * may only carry as that value (`rules.createAllocation.pinned`: the Scaleway project it
+   * is scoped to, the Civo network the region names): the caller's own body proves nothing.
+   */
+  resolved: Record<string, string | null | undefined> = {},
 ) {
   const rules = pack.rules;
   const plan = pointer(body, rules.planField);
@@ -1175,7 +1910,16 @@ export function acceptCreate(
     typeof name === 'string' &&
     /^[a-z0-9][a-z0-9-]{1,62}$/.test(name) &&
     typeof plan === 'string' &&
-    planAllowed(rules, limits.plans, plan) &&
+    // A pack that sends a native plan id compares the public plan its catalog row spells;
+    // every other pack compares the plan field exactly as the create sends it.
+    (rules.planValueIdField === undefined
+      ? planAllowed(rules, limits.plans, plan)
+      : planAllowed(
+          rules,
+          limits.plans,
+          publicPlan(rules, body, planRow) ?? '',
+          publicPlan(rules, body, planRow),
+        )) &&
     // A region-addressed endpoint carries the region in its origin, not in the request.
     (rules.regionField === null || (typeof region === 'string' && limits.regions.includes(region))) &&
     (typeof image === 'string' ||
@@ -1192,11 +1936,27 @@ export function acceptCreate(
     (rules.createRule === 'none'
       ? true
       : rules.createRule === 'network'
-        ? pointer(body, rules.networkField) === undefined ||
-          onlyNested(pointer(body, rules.networkField), rules.networkField, rules.networkFields) &&
-            Object.values(record(pointer(body, rules.networkField))!).every((value) => typeof value === 'boolean')
-        : pointer(body, rules.backupsField) === undefined || pointer(body, rules.backupsField) === false)
+        ? networkBlockAllowed(body, rules.networkField, rules.networkFields)
+        : pointer(body, rules.backupsField) === undefined || pointer(body, rules.backupsField) === false) &&
+    pinnedValuesMatch(pack, body, resolved)
   );
+}
+
+/**
+ * Every pinned field an ADMITTED create carries is the value the relay read from the cloud,
+ * on the body and on each object a nested template keyed by device names. An absent field is
+ * refused too: a create that omits a placement the pack pins would be sent without it.
+ */
+export function pinnedValuesMatch(
+  pack: PolicyPack,
+  body: Record<string, unknown>,
+  resolved: Record<string, string | null | undefined>,
+) {
+  return (pack.rules.createAllocation?.pinned ?? []).every((entry) => {
+    const expected = resolved[entry.from];
+    if (typeof expected !== 'string' || expected.length === 0) return false;
+    return allocationMatches(body, entry.field).every((value) => value === expected);
+  });
 }
 
 /**
@@ -1227,6 +1987,28 @@ export function acceptAction(
     typeof command === 'string' &&
     actionClass(pack, command) !== null &&
     actionBodyAllowed(rules, body, command)
+  );
+}
+
+/**
+ * The network block a create may carry. Absent, it is the pack's own default. Present, it is
+ * an object whose every member is a boolean the pack declares (`public_net: {ipv4: true,
+ * ipv6: false}`); a block that is not an object (a string, a number, a list) is REFUSED,
+ * never read into a crash.
+ */
+function networkBlockAllowed(
+  body: Record<string, unknown>,
+  field: string,
+  fields: readonly string[],
+) {
+  const value = pointer(body, field);
+  if (value === undefined) return true;
+  const row = record(value);
+  return (
+    row !== null &&
+    Object.keys(row).length > 0 &&
+    onlyNested(row, field, fields) &&
+    Object.values(row).every((member) => typeof member === 'boolean')
   );
 }
 

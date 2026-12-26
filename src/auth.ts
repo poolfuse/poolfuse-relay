@@ -138,6 +138,8 @@ export type SignedRequest = {
   contentType: string | null;
   /** The structured body, for a family that rewrites it into an envelope. */
   json?: unknown;
+  /** Additional transport headers that must be included in request signing (e.g. `x-amz-target`). */
+  headers?: Record<string, string>;
 };
 
 /**
@@ -345,6 +347,12 @@ export type AuthResult = {
    * credential carries a service catalog (OpenStack). Null for every other family.
    */
   base: URL | null;
+  /**
+   * The token body a Keystone exchange answered (`{token: {project, user}}`), when the
+   * caller asked for it: it is the principal the credential authenticates, and the one
+   * thing an account route is never needed to learn. Absent for every other family.
+   */
+  body?: unknown;
 };
 
 const noAuth = { headers: {}, fields: {}, payload: null, base: null } satisfies AuthResult;
@@ -708,6 +716,19 @@ export async function sigv4Headers(
   if (request.contentType !== null) values['content-type'] = request.contentType;
   if (auth.contentSha256Header) values['x-amz-content-sha256'] = payloadHash;
   if (sessionToken !== null) values['x-amz-security-token'] = sessionToken;
+  if (request.headers) {
+    for (const [key, value] of Object.entries(request.headers)) {
+      const lower = key.toLowerCase();
+      if (
+        lower === 'host' ||
+        lower === 'authorization' ||
+        lower === 'content-length' ||
+        lower === 'transfer-encoding'
+      )
+        continue;
+      if (values[lower] === undefined) values[lower] = value;
+    }
+  }
   // A pack may pin the exact signed set; otherwise every header the transport adds is signed.
   const names = (auth.signedHeaders ?? Object.keys(values)).map((name) => name.toLowerCase()).sort();
   const canonicalHeaders = names
@@ -1013,6 +1034,13 @@ type KeystoneSession = {
   services: KeystoneServiceRoutes | null;
 };
 
+/**
+ * The token body of the Keystone session each cache key last answered. It holds only the
+ * principal (project, user, roles, catalog) Keystone returned, never the credential, and a
+ * session that expires is simply replaced when the next exchange answers.
+ */
+const keystoneBodies = new Map<string, unknown>();
+
 function keystoneSession(value: string | null): KeystoneSession | null {
   if (value === null) return null;
   try {
@@ -1103,10 +1131,13 @@ async function keystone(
       Math.max(lifetime, 60),
     );
     cached = { subject, base: base?.href ?? null, services };
+    // The body is the token's principal; a re-used session answers it from the cache.
+    keystoneBodies.set(cacheKey, body);
   }
   const session = cached!;
   return {
     ...noAuth,
+    body: keystoneBodies.get(cacheKey),
     headers: assertSafeValues({ [auth.header]: auth.prefix + session.subject }),
     // The address a route is joined onto. A per-service pack answers from the route's own
     // prefix; every other shape keeps the one `serviceType` endpoint.

@@ -141,6 +141,7 @@ async function fixture(t, { mutate, provider, regions = 'hel1' } = {}) {
   });
   return {
     calls,
+    info: async () => (await worker.dispatchFetch(new URL('/v1/info', origin).href)).json().catch(() => null),
     get control() {
       return control;
     },
@@ -455,6 +456,110 @@ test('a failed post-create step leaves the lease creating and answers unknown', 
   const row = await relay.control.leaseRow(leaseBody().leaseId);
   assert.equal(row.serverId, '41');
   assert.equal(row.state, 'creating');
+});
+
+/**
+ * The create's own answer named this server, carrying the lease label the create sent, so
+ * the lease's receipt proves it ours when the provider then refuses a post-create step.
+ * The proof is recorded with the refused step, and a server that later drops its label is
+ * still deleted instead of being kept, at its TTL and on `DELETE`.
+ *
+ * The synthetic `acme` pack answers a create in one call (`createFollowUp` is off), so its
+ * receipt settles inside the create and the step runs there, as the step's unit case above
+ * states. The refusal is the documented `422` class the pack declares in `createErrors`: the
+ * ledger then settles `deleting` at once. The step keeps refusing on every retry, so the
+ * ledger ends exactly where the refusal put it even after a reaper pass.
+ */
+function refusedServer(t) {
+  let body;
+  // The server the provider holds, and whether it still carries the lease label.
+  let server;
+  let labelled = true;
+  return fixture(t, {
+    mutate: (pack) => {
+      pack.lease.postCreate = [
+        { method: 'PUT', pathTemplate: '/v1/servers/{id}/power', expectStatus: [202] },
+      ];
+      pack.lease.createFollowUp = undefined;
+      pack.rules.createErrors = [
+        { status: 422, codePath: '/code', values: ['refused'], as: 'provider_capacity' },
+      ];
+    },
+    provider: async (request, url) => {
+      if (url.pathname === servers && request.method === 'POST') {
+        body = await request.json();
+        server = serverRow(body);
+        return Response.json({ server }, { status: 201 });
+      }
+      if (url.pathname === `${servers}/41` && request.method === 'GET') {
+        if (!server) return Response.json({ error: 'not found' }, { status: 404 });
+        const row = { ...server, ...(labelled ? {} : { labels: {} }), state: 'off' };
+        return Response.json({ server: row });
+      }
+      if (url.pathname === servers && request.method === 'GET')
+        return Response.json({ servers: server ? [server] : [] });
+      if (url.pathname === `${servers}/41/power` && request.method === 'PUT') {
+        await request.json();
+        return Response.json({ code: 'refused' }, { status: 422 });
+      }
+      if (url.pathname === `${servers}/41` && request.method === 'DELETE') {
+        server = null;
+        return new Response(null, { status: 204 });
+      }
+      return new Response(null, { status: 404 });
+    },
+  }).then((relay) => ({
+    relay,
+    calls: relay.calls,
+    info: relay.info,
+    dropLabel: () => {
+      labelled = false;
+    },
+    held: () => server,
+  }));
+}
+
+test('a refused post-create step keeps the server ours: the TTL deletes it once its label is lost', async (t) => {
+  const world = await refusedServer(t);
+  const created = await world.relay.send('POST', routes, leaseBody());
+  assert.equal(created.status, 502, JSON.stringify(created.data));
+  assert.equal(created.data.error, 'create_outcome_unknown');
+  // The create's own answer named this server and carried the lease label, so the lease's
+  // receipt proves it ours: the refused step never unsays that, and the row is going.
+  const settled = await world.relay.control.leaseRow(leaseBody().leaseId);
+  assert.equal(settled.serverId, '41', JSON.stringify({ settled, calls: world.calls }));
+  assert.notEqual(settled.state, 'active', JSON.stringify({ settled, calls: world.calls }));
+  // The tag never arrives: the record the provider keeps carries no lease label.
+  world.dropLabel();
+  // The TTL alone, no request: the ledger's own proof outlives the lost label.
+  await world.relay.control.runDue('UPDATE leases SET expiresAt = createdAt + 1, nextAttemptAt = 0');
+  let row;
+  for (let pass = 0; pass < 30; pass++) {
+    const fired = await world.relay.control.runDue('UPDATE leases SET nextAttemptAt = 0');
+    row = await world.relay.control.leaseRow(leaseBody().leaseId);
+    if (row.state === 'deleted' || fired === 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(row.state, 'deleted', JSON.stringify({ row, calls: world.calls }));
+  assert.equal(world.held(), null, world.calls.join('|'));
+});
+
+test('a refused post-create step keeps the server ours: DELETE deletes it once its label is lost', async (t) => {
+  const world = await refusedServer(t);
+  await world.relay.send('POST', routes, leaseBody());
+  world.dropLabel();
+  const requested = await world.relay.send('DELETE', `${routes}/${leaseBody().leaseId}`);
+  assert.equal(requested.status, 202, JSON.stringify(requested.data));
+  await world.relay.control.runDue(null);
+  let row;
+  for (let pass = 0; pass < 30; pass++) {
+    await world.relay.control.runDue(null);
+    row = await world.relay.control.leaseRow(leaseBody().leaseId);
+    if (row.state === 'deleted') break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(row.state, 'deleted', JSON.stringify({ row, calls: world.calls }));
+  assert.equal(world.held(), null, world.calls.join('|'));
 });
 
 test('a raw text body renders plain placeholders and refuses an unknown name', () => {

@@ -148,7 +148,7 @@ for (const [name, provider] of Object.entries(providers)) {
       MONOVPS_PUBLIC_KEY: publicKey,
       MONOVPS_CONNECTION_ID: connectionId,
       LEASE_MIN_TTL_SECONDS: '300',
-      LEASE_MAX_TTL_SECONDS: '604800',
+      LEASE_MAX_TTL_SECONDS: '2592000',
     };
   }
 

@@ -43,7 +43,14 @@ import {
 import { PackStore, RelayPackError, loadRelayPack, type LoadedPack } from './pack';
 import {
   acceptAction,
+  accountIdentityFrom,
+  accountIdentityPath,
+  accountIdentityRoute,
+  principalAccountIdentity,
+  accountIdentitySearch,
   acceptCreate,
+  pinnedValuesMatch,
+  applyCreateAllocation,
   acceptCreateOptions,
   acceptFirewallAction,
   acceptFirewallCreate,
@@ -59,6 +66,9 @@ import {
   createDevices,
   createName,
   defaultProjectSearch,
+  guardedItemId,
+  guardPathMatches,
+  stripPublicPlan,
   guardrails,
   hasLabel,
   isConsoleAction,
@@ -84,9 +94,10 @@ import {
   writePointer,
 } from './policy';
 import { PageResponseError, PageWalkCapped, PageWalkIncomplete, pageRows, walkPages } from './pagination';
-import { envelope, pointer } from './pointer';
+import { envelope, pointer, pointerTail } from './pointer';
 import {
   AccessTokenCache,
+  ProviderAuthError,
   SecretStore,
   authorize,
   invalidateToken,
@@ -425,10 +436,45 @@ type Json = NonNullable<ReturnType<typeof record>>;
  * not-found code matched; anything else that arrives as 404 (a bare body, an unmapped code,
  * a gateway's HTML page) becomes a 502 so a provider fault is never read as absence.
  */
+/**
+ * The identity payload a bearer token signs: the middle segment of a compact JWS
+ * (`header.payload.signature`). A token that is not one, or whose payload is not an object,
+ * has no claims - and a pack that states its account from claims is then refused.
+ */
+function decodeTokenClaims(token: string): Json | null {
+  const parts = token.split('.');
+  if (parts.length !== 3 || parts[1] === '') return null;
+  try {
+    const padded = parts[1]!.replaceAll('-', '+').replaceAll('_', '/');
+    const value: unknown = JSON.parse(atob(padded + '='.repeat((4 - (padded.length % 4)) % 4)));
+    return record(value);
+  } catch {
+    return null;
+  }
+}
+
 function failClosedQueryStatus(status: number, query: PolicyPack['queryApi']) {
   return query !== undefined && status === 404 ? 502 : status;
 }
+/**
+ * The credential families whose token this relay exchanges for itself. Their access token is
+ * the principal an account route would otherwise be read for (an IBM IAM bearer signs the
+ * account id), so a pack of one may state its account from it. A `bearer` pack is NOT here:
+ * its key never leaves the relay, so nothing borrows it to read a second service.
+ */
+const TOKEN_ORIGINS = ['oauth-jwt-exchange', 'oauth-client-credentials', 'apikey-exchange'] as const;
+
 type InfoKeys = { privateKey: string; publicKey: string };
+
+/**
+ * The key a plan record carries one of the row's tokens under. A plan the create states as
+ * one record (`plan: {id, family, size}`) names each token by the catalog row's own field
+ * name, so the pack declares one pointer per token and the relay reads it back unchanged.
+ */
+function planToken(path: string): string {
+  return pointerTail(path) ?? path;
+}
+
 /**
  * The 80% daily row-write breaker refused a new create. The response keeps the reserved
  * 20% of the day's SQLite budget for deletion, the alarm reaper and the local reap, and
@@ -595,7 +641,7 @@ async function defaultPlacementList(
       ? rows
       : matchField === undefined
         ? []
-        : rows.filter((row) => pointer(row, matchField) === config.matchEquals);
+        : rows.filter((row) => pointer(row, matchField) === ('matchEquals' in config ? config.matchEquals : undefined));
   // Each row travels with only the id (and the field that proves it), never the rest of
   // the account's objects.
   const narrowed = matched.map((row) => {
@@ -609,6 +655,31 @@ async function defaultPlacementList(
   return Response.json({ [envelopeKey]: narrowed }, { headers: { 'cache-control': 'no-store' } });
 }
 
+/**
+ * The one query a guarded item's document read may carry, as the pack declares it: each
+ * declared name once, with `{region}` rendered from the region this relay serves. Null
+ * means the read is not servable here (an unrenderable placeholder), not an empty query.
+ */
+function guardQuery(pack: PolicyPack, path: string, servedRegions: ReadonlySet<string>): string | null {
+  for (const guard of pack.teardown.guards ?? []) {
+    if (guard.ownership === undefined || guardedItemId(pack, path) === null) continue;
+    const rendered: Array<[string, string]> = [];
+    for (const [name, template] of Object.entries(guard.ownership.query ?? {})) {
+      const region = template.split('{region}');
+      if (region.length === 1) {
+        rendered.push([name, template]);
+        continue;
+      }
+      const [before, after, ...rest] = region as [string, string, ...string[]];
+      if (after === undefined || rest.length > 0) return null;
+      if (servedRegions.size !== 1) return null;
+      rendered.push([name, `${before}${[...servedRegions][0]}${after}`]);
+    }
+    return rendered.length ? `?${new URLSearchParams(rendered).toString()}` : '';
+  }
+  return null;
+}
+
 function leaseOnlyAllowed(
   pack: PolicyPack,
   method: string,
@@ -616,6 +687,8 @@ function leaseOnlyAllowed(
   sentinel: string,
   ownsLeaseServer: (id: string) => boolean,
   ownsAction: (id: string) => boolean,
+  /** The regions this relay serves, for a guarded read whose query names one. */
+  regions: ReadonlySet<string>,
 ): boolean {
   const path = url.pathname;
   // Egress firewalls are lease-essential: the pack policy owns exactly which firewall
@@ -625,6 +698,15 @@ function leaseOnlyAllowed(
   // account. A lease-only relay accepts exactly that body, in the shape the pack declares.
   if (method === 'POST') return path === keyPath(pack) && !url.search;
   if (method !== 'GET') return false;
+  // A guarded item's own document read is lease-essential: it is how the teardown proves a
+  // volume or address riding a server delete is the lease's own. It is exactly one read of
+  // one identifier, and the query is the pack's own declaration (a literal, or
+  // `{region}` rendered from the one region this relay serves) and nothing else.
+  if (guardedItemId(pack, path) !== null) {
+    const query = guardQuery(pack, path, regions);
+    if (query === null) return false;
+    return url.search === query;
+  }
   const allowed = pack.runtime.leaseOnly;
   // A collection that cannot be filtered by name is read whole to find the one key.
   if (pack.rules.suppressionKey?.lookup === 'by-list' && path === keyPath(pack) && url.search === '')
@@ -703,6 +785,10 @@ function imageChecksPass(
     const value = pointer(row, check.pointer);
     if (check.in !== undefined)
       return (check.in as unknown[]).some((allowed) => allowed === value);
+    // A capability list certified by membership: the field must be an array that carries
+    // the value, so an absent or differently shaped list never reads as "it has it".
+    if (check.contains !== undefined)
+      return Array.isArray(value) && value.some((entry) => entry === check.contains);
     return value === check.equals;
   });
 }
@@ -1309,11 +1395,13 @@ export class RelayCore implements RelayDispatcher {
       throw new Error('Invalid upstream');
     const endpoint = pack.endpoint;
     const query = pack.queryApi;
+    const rpc = pack.jsonRpc;
     let target = url;
     let nativeMethod = method;
     let text: string | undefined;
     let contentType: string | null = null;
     let operation: QueryOperation | null = null;
+    let extraHeaders: Record<string, string> = {};
     // Set once the one permitted token refresh has been spent (see the 401 retry below).
     let renewed = false;
     // A raw text body (a lease step writing a cloud-config as `text/plain`) is the exact
@@ -1321,6 +1409,19 @@ export class RelayCore implements RelayDispatcher {
     if (rawText !== undefined) {
       text = rawText;
       contentType = 'text/plain';
+    } else if (rpc && action !== undefined) {
+      const mapped = rpc.operations?.[action]?.action;
+      const allowedValues = rpc.operations
+        ? new Set(Object.values(rpc.operations).map((entry) => entry.action))
+        : null;
+      const resolvedAction = mapped ?? (allowedValues === null || allowedValues.has(action) ? action : null);
+      if (!resolvedAction || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(resolvedAction))
+        throw new Error('Unsupported JSON-RPC operation');
+      target = this.pinnedUpstream(resolveQueryPath(pack.endpoint.origin, rpc.path), pack);
+      nativeMethod = 'POST';
+      text = JSON.stringify(body ?? {});
+      contentType = rpc.contentType ?? 'application/x-amz-json-1.1';
+      extraHeaders = { [rpc.targetHeader.toLowerCase()]: rpc.targetPrefix + resolvedAction };
     } else if (query) {
       const request = queryRequest(pack, {
         method,
@@ -1371,7 +1472,14 @@ export class RelayCore implements RelayDispatcher {
     const sign = async () => {
       const request = await authorize(
         auth,
-        { method: nativeMethod, url: target, body: text ?? '', contentType, json: body },
+        {
+          method: nativeMethod,
+          url: target,
+          body: text ?? '',
+          contentType,
+          json: body,
+          ...(Object.keys(extraHeaders).length === 0 ? {} : { headers: extraHeaders }),
+        },
         dependencies,
       );
       // A credential that carries a service catalog (OpenStack) addresses the API at the
@@ -1406,6 +1514,7 @@ export class RelayCore implements RelayDispatcher {
         headers: {
           accept: endpoint.responseEncoding === 'xml' ? 'application/xml' : 'application/json',
           ...(outgoingType === null ? {} : { 'content-type': outgoingType }),
+          ...extraHeaders,
           ...request.headers,
           // A raw text body declares its own `text/plain` type; an auth family that also
           // names a content type must never relabel it as JSON. The type is exactly
@@ -1772,6 +1881,64 @@ export class RelayCore implements RelayDispatcher {
       : image.public === true;
   }
 
+  /**
+   * The catalog row a pack that resolves its plan through a catalog read names for one
+   * create body. The plan is carried in the body at the field the pack declares
+   * (`rules.planPublicField`), because the interpreter resolves it before this relay sees the
+   * body: ONE scalar (`standard.tiny`) or ONE record whose `id` is that spelling and whose
+   * `name`/`size` are the catalog row's own tokens. One query-free read of the declared list,
+   * and exactly one row whose two declared fields carry the plan's two tokens; its `idField`
+   * must be the id the body carries. Zero or several rows, a short answer or an unreadable
+   * one is a refusal: a plan the catalog does not publish is never created.
+   */
+  private async planCatalogRow(
+    pack: PolicyPack,
+    body: Json,
+  ): Promise<Record<string, unknown> | null | false> {
+    const rules = pack.rules;
+    const config = rules.planCatalog;
+    const publicField = rules.planPublicField;
+    if (config === undefined || publicField === undefined) return null;
+    const id = pointer(body, rules.planValueIdField!);
+    const stated = pointer(body, publicField);
+    // The plan's own two tokens. A pack that declares the row's own name/size fields reads
+    // them from the record the body carries; every other pack reads the row's two tokens in
+    // the record's own names (`name`/`size`), which is the spelling every plan record shares.
+    let name: unknown;
+    let size: unknown;
+    if (rules.planValueNameField !== undefined && rules.planValueSizeField !== undefined) {
+      const plan = record(stated);
+      name = plan === null ? undefined : plan[planToken(rules.planValueNameField)];
+      size = plan === null ? undefined : plan[planToken(rules.planValueSizeField)];
+    } else {
+      // A pack that names no row fields reads the record's own `name`/`size`, the spelling
+      // every plan record shares whatever the catalog calls the row fields.
+      const plan = record(stated);
+      name = plan === null ? undefined : plan.name;
+      size = plan === null ? undefined : plan.size;
+    }
+    if (typeof id !== 'string' || typeof name !== 'string' || typeof size !== 'string') return false;
+    const nameField = rules.planValueNameField ?? config.matchField;
+    const sizeField = rules.planValueSizeField ?? config.sizeField;
+    if (sizeField === undefined) return false;
+    const response = await this.upstream(this.url(config.path)).catch(() => null);
+    if (!response || !response.ok) {
+      await response?.body?.cancel();
+      return false;
+    }
+    const rows = pointer(await response.json<Json>().catch(() => null), config.listPointer);
+    if (!Array.isArray(rows)) return false;
+    // One row exactly: the plan's name in the matched field and its size beside it, and that
+    // row's id is the value the create sends.
+    const matches = rows.filter(
+      (row) => pointer(row, nameField) === name && pointer(row, sizeField) === size,
+    );
+    if (matches.length !== 1) return false;
+    const row = record(matches[0]);
+    if (!row || pointer(row, config.idField) !== id) return false;
+    return row;
+  }
+
   private async reclaimSlots(limits: Guardrails, leased = false) {
     const cap = leased ? limits.maxLeased : limits.maxPersistent;
     if (serverSlots(this.storage, leased) < cap) return;
@@ -1908,9 +2075,14 @@ export class RelayCore implements RelayDispatcher {
     const name = createName(pack, body);
     const image = pointer(body, rules.imageField);
     const attachments = firewallAttachments(pack, body);
+    const planRow = await this.planCatalogRow(pack, body);
     if (
+      planRow === false ||
       typeof name !== 'string' ||
-      !acceptCreate(pack, body, limits) ||
+      !acceptCreate(pack, body, limits, planRow) ||
+      // Nothing this create sends may name an object that already exists: only the pack's
+      // allocation rule decides which fields are allowed, filled or forbidden.
+      !applyCreateAllocation(pack, body) ||
       attachments === null ||
       !(await this.attachManagedFirewalls(attachments)) ||
       !(await this.allowedImage(image, regionOf(pack, body)))
@@ -1919,6 +2091,7 @@ export class RelayCore implements RelayDispatcher {
     const devices = await this.acceptDevices(body, undefined, limits);
     if (devices === false) return reject(403, 'create_guardrails');
     if (devices instanceof Response) return devices;
+    stripPublicPlan(pack, body);
     // The server plus every created device spends one create unit each.
     const creates = 1 + devices.creates;
     await this.reclaimSlots(limits);
@@ -2153,11 +2326,16 @@ export class RelayCore implements RelayDispatcher {
     return this.exclusive(() =>
       this.leases.create(
         body,
-        async (create, leaseId) => {
+        async (create, leaseId, planRow, pinned) => {
           const limits = guardrails(this.env);
           const attachments = firewallAttachments(pack, create);
+          // A plan the create names by a native id is admitted only as the catalog row it
+          // resolves to; that row was read once above, and the same row is admitted here.
+          // The project and default network are only ever the ones the relay read itself.
           if (
-            !acceptCreate(pack, create, limits) ||
+            !pinnedValuesMatch(pack, create, pinned) ||
+            !acceptCreate(pack, create, limits, planRow, pinned) ||
+            !applyCreateAllocation(pack, create, pinned) ||
             attachments === null ||
             !(await this.attachManagedFirewalls(attachments)) ||
             // The image is certified in the region the placement was accepted for: a
@@ -2168,6 +2346,8 @@ export class RelayCore implements RelayDispatcher {
             ))
           )
             return null;
+          // The field that explained the plan never reaches the provider.
+          stripPublicPlan(pack, create);
           // Evaluated once: an accepted create with zero created devices answers a truthy
           // object, so it must never be folded into the boolean guard above.
           const devices = await this.acceptDevices(create, leaseId, limits);
@@ -2178,6 +2358,7 @@ export class RelayCore implements RelayDispatcher {
           // the server again would double it and refuse a lease that still fits the window.
           return { limits, creates: devices.creates };
         },
+        (plan) => this.planCatalogRow(pack, plan),
         (limits) => this.reclaimSlots(limits, true),
         // A replay of an already-admitted lease never reaches this callback; only a new
         // admission is refused when the day's row-write budget is nearly spent.
@@ -2263,6 +2444,16 @@ export class RelayCore implements RelayDispatcher {
       (url.pathname === leasePath || url.pathname.startsWith(leasePath + '/'))
     )
       return this.leaseRequest(url, method, payload);
+    // The account identity a pack declares: one fixed route, answered from the pack's own
+    // read with the id alone, in every mode. It widens nothing else.
+    if (
+      pack.runtime.accountIdentity &&
+      url.origin === pack.endpoint.origin &&
+      url.pathname === accountIdentityRoute
+    ) {
+      if (method !== 'GET' || url.search || payload.byteLength) return reject(403, 'path_denied');
+      return this.accountIdentity(pack.runtime.accountIdentity);
+    }
     // Replaying an uncertain create may need an exact server read to recover its addresses.
     const leaseOnlyMode = leaseOnly(this.env);
     const leaseServerId =
@@ -2289,6 +2480,7 @@ export class RelayCore implements RelayDispatcher {
         sentinelId(this.env),
         (id) => this.leases.activeIdForServer(id) !== undefined,
         (id) => this.sql.exec('SELECT id FROM actions_owned WHERE id = ?', id).toArray().length > 0,
+        new Set(guardrails(this.env).regions),
       ) &&
       // Last: a placement default read a lease needs before any server exists. `read()`
       // serves it narrowed to the one default row, only after this decision was made.
@@ -2342,6 +2534,36 @@ export class RelayCore implements RelayDispatcher {
       allowed.kind === 'tagRead'
     )
       return this.firewallRead(allowed, url);
+    if (allowed.kind === 'guardedItem') {
+      // The teardown's proof read: the item's own document, narrowed to the id and the one
+      // marker the guard proves. Any other volume, delivery address or image field never
+      // leaves the relay on this route.
+      const item = guardedItemId(pack, url.pathname);
+      const guard = (pack.teardown.guards ?? []).find(
+        (entry) => entry.ownership !== undefined && item !== null && guardPathMatches(entry, item, pack),
+      );
+      const ownership = guard?.ownership;
+      if (!ownership) return reject(403, 'path_denied');
+      // The proof route is the relay's own; the cloud reads the item's document route.
+      const document = new URL(url.href);
+      const read = (ownership.readTemplate ?? ownership.pathTemplate).replace('{item}', item!);
+      document.pathname = read.split('?')[0]!;
+      const response = await this.upstream(document);
+      if (!response.ok) return providerResponse(response);
+      let body: Json;
+      try {
+        body = await response.json<Json>();
+      } catch {
+        return reject(502, 'invalid_provider_response');
+      }
+      // The reply answers the same document shape the pack declares: a nested field
+      // (`/volume/tags`) keeps its wrapper, a root one (`/tags`) is the bare document.
+      const keys = ownership.field.slice(1).split('/');
+      const target: Json = keys.length === 1 ? {} : { [keys[0]!]: {} };
+      const container = keys.length === 1 ? target : (target[keys[0]!] as Json);
+      writePointer(container, `/${keys[keys.length - 1]!}`, pointer(body, ownership.field));
+      return Response.json(target, { headers: { 'cache-control': 'no-store' } });
+    }
     if (allowed.kind === 'volumeList') {
       const root = url.searchParams.get('relay_server_id');
       if (root !== null) return this.dependencies(url, 'volumes', undefined, root, limits);
@@ -2574,6 +2796,84 @@ export class RelayCore implements RelayDispatcher {
     const ids = tagResourceTargets(pack, body);
     if (!ids) return false;
     return ids.every((id) => this.leases.activeIdForServer(id) !== undefined);
+  }
+
+  private async accountIdentity(
+    identity: NonNullable<PolicyPack['runtime']['accountIdentity']>,
+  ): Promise<Response> {
+    // A pack whose account is the principal its credential already authenticates answers
+    // from that principal alone: no account route is called, so a cloud that publishes none
+    // (IBM VPC, GandiCloud) can still state the account it holds. Fields the read route would
+    // have stated are not available here, so such a pack carries none.
+    if (identity.pathTemplate === undefined) {
+      if (identity.rows !== undefined || identity.matchField !== undefined)
+        return reject(502, 'provider_identity_unavailable');
+      // Only a family whose credential this relay itself exchanges can state a principal: a
+      // Keystone token (a Gandi project and its user) or a token exchange whose access token
+      // signs the account id (an IBM IAM bearer). A pack with any other grant states none.
+      const auth = this.pack().endpoint.auth;
+      if (
+        auth === undefined ||
+        !(auth.kind === 'keystone-v3' || TOKEN_ORIGINS.includes(auth.kind as never))
+      )
+        return reject(502, 'provider_identity_unavailable');
+      let claims: Json | null;
+      try {
+        const answer = await authorize(
+          packAuth(this.pack()),
+          { method: 'GET', url: this.url('/'), body: '', contentType: 'application/json' },
+          {
+            secrets: this.secrets,
+            tokens: this.tokens,
+            origins: this.origins,
+            packHash: this.loaded?.hash ?? '',
+          },
+        );
+        // A Keystone exchange answers the token BODY itself (`{token: {project, user}}`),
+        // which is the principal; a bearer family answers its token in the auth header, a
+        // compact JWS whose payload is.
+        if (auth.kind === 'keystone-v3') claims = record(answer.body);
+        else {
+          const field = 'header' in auth ? auth.header : 'authorization';
+          const prefix = 'prefix' in auth ? auth.prefix : 'Bearer ';
+          const value = answer.headers[field.toLowerCase()];
+          claims =
+            typeof value === 'string' && value.startsWith(prefix)
+              ? decodeTokenClaims(value.slice(prefix.length))
+              : null;
+        }
+      } catch {
+        return reject(502, 'provider_identity_unavailable');
+      }
+      const fields: Record<string, string | undefined> = Object.create(null);
+      for (const [name, at] of Object.entries(identity.id.prefix)) {
+        const value = claims === null ? undefined : pointer(claims, at);
+        fields[name] = typeof value === 'string' ? value : undefined;
+      }
+      const account = principalAccountIdentity(identity, { fields });
+      if (account === null) return reject(502, 'provider_identity_unavailable');
+      return Response.json({ account }, { headers: { 'cache-control': 'no-store' } });
+    }
+    const search = accountIdentitySearch(identity, this.env, guardrails(this.env).regions[0]);
+    // The relay's own configuration is missing a value the read needs.
+    if (search === null) return reject(409, 'account_organization_required');
+    const path = accountIdentityPath(identity, this.env);
+    // The route names the project or the sentinel this relay is bound to; without it no
+    // read is made at all, and the missing setting is the operator's to fill in.
+    if (path === null) return reject(409, 'account_organization_required');
+    // A credential the cloud itself refuses is the cloud's answer about this account, not a
+    // relay fault: it is a typed refusal the transport forwards unchanged, whether the cloud
+    // said so on the accounted route or on the grant the relay exchanged to reach it.
+    const response = await this.upstream(this.url(path + search)).catch((error: unknown) => {
+      if (error instanceof ProviderAuthError) return reject(401, 'provider_auth_rejected');
+      throw error;
+    });
+    if (response.status === 401 || response.status === 403)
+      return reject(401, 'provider_auth_rejected');
+    if (!response.ok) return providerResponse(response);
+    const account = accountIdentityFrom(identity, await response.json<Json>().catch(() => null));
+    if (!account) return reject(502, 'provider_identity_unavailable');
+    return Response.json({ account }, { headers: { 'cache-control': 'no-store' } });
   }
 
   private async read(url: URL, limits: Guardrails): Promise<Response> {
