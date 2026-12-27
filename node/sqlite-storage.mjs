@@ -29,6 +29,19 @@ const MAX_HANDLER_RETRY_MS = 60_000;
  * The lock relies on POSIX file locking. Network filesystems that do not implement
  * it correctly are not supported for relay state.
  */
+/**
+ * The loggable shape of an error: bounded class name and code, never its raw message.
+ * Matches `forwardFailure()` in `src/relay.ts` while allowing uppercase Node/SQLite codes.
+ */
+export function safeErrorLog(error) {
+  const name =
+    error instanceof Error && /^[A-Za-z]{1,40}$/.test(error.name) ? error.name : 'Error';
+  const code = error && typeof error === 'object' ? error.code : undefined;
+  return typeof code === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(code)
+    ? { error: name, code }
+    : { error: name };
+}
+
 export function acquireDatabaseLock(databasePath) {
   if (databasePath === ':memory:') return { path: null, release() {} };
   const path = `${databasePath}.lock`;
@@ -44,10 +57,18 @@ export function acquireDatabaseLock(databasePath) {
     } catch {
       // Nothing usable to close.
     }
-    const message = String(error?.message ?? error);
-    if (/database is locked|SQLITE_BUSY/i.test(message))
+    const isBusy =
+      error?.code === 'SQLITE_BUSY' ||
+      error?.errcode === 5 ||
+      /database is locked|SQLITE_BUSY/i.test(String(error?.message ?? ''));
+    if (isBusy)
       throw new Error(`relay database is already in use: ${databasePath}`);
-    throw new Error(`cannot lock relay database: ${message}`);
+    const info = safeErrorLog(error);
+    throw new Error(
+      info.code
+        ? `cannot lock relay database (${info.error}: ${info.code})`
+        : `cannot lock relay database (${info.error})`,
+    );
   }
   let released = false;
   return {
@@ -313,7 +334,7 @@ export class SqliteRelayStorage {
       this.retryMs = HANDLER_RETRY_MS;
       this.failingSince = null;
     } catch (error) {
-      console.error(`lease reaper failed: ${error instanceof Error ? error.message : error}`);
+      console.error('lease_reaper_failed', safeErrorLog(error));
       if (this.failingSince === null) this.failingSince = this.now();
       this.retryMs = Math.min(this.retryMs * 2, MAX_HANDLER_RETRY_MS);
       // Arm the retry first, with no database dependency; persistence is best effort.
@@ -321,11 +342,7 @@ export class SqliteRelayStorage {
       try {
         this.metaPutSync('alarm', this.now() + this.retryMs);
       } catch (persistError) {
-        console.error(
-          `lease reaper could not persist its retry: ${
-            persistError instanceof Error ? persistError.message : persistError
-          }`,
-        );
+        console.error('lease_reaper_retry_persist_failed', safeErrorLog(persistError));
       }
     } finally {
       this.runs -= 1;

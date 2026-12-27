@@ -1,7 +1,7 @@
 import { RelayCore } from '../src/relay.ts';
 import { createClock } from './clock.mjs';
 import { createRelayServer } from './http.mjs';
-import { acquireDatabaseLock, openStorage } from './sqlite-storage.mjs';
+import { acquireDatabaseLock, openStorage, safeErrorLog } from './sqlite-storage.mjs';
 
 /**
  * Start the self-hosted relay: take the single-writer lock, open durable storage,
@@ -38,10 +38,7 @@ export async function startRelay(config, { drainMs = 5000, onError } = {}) {
       publicOrigin: config.publicOrigin,
       onError:
         onError ??
-        ((error) =>
-          console.error(
-            `relay request failed: ${error instanceof Error ? error.message : error}`,
-          )),
+        ((error) => console.error('relay_request_failed', safeErrorLog(error))),
     });
     await new Promise((resolve, reject) => {
       server.once('error', reject);

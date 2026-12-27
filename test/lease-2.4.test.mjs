@@ -196,7 +196,7 @@ test('advertises the extension capability with the current relay protocol', asyn
   const worker = await fixture(t);
   const info = await worker.info();
   assert.equal(info.status, 200);
-  assert.equal(info.data.version, '2.5.0');
+  assert.equal(info.data.version, '2.5.1');
   // The capability is a header, so the signed body keeps its 1.x shape.
   assert.equal(info.headers.get('x-monovps-lease-extend-seconds'), '2592000');
   assert.equal(info.data.leaseExtendSeconds, undefined);

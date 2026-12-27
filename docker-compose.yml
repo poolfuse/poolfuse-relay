@@ -1,0 +1,55 @@
+# Production Docker Compose template for the PoolFuse BYOC relay.
+#
+# Place your downloaded pack at ./pack.json and put non-secret settings in ./relay.env
+# (or inject credentials through your secret manager CLI such as `doppler run`, `op run`,
+# `infisical run`, or `sops exec-env`). Never commit relay.env or secret files.
+#
+# Start:
+#   docker compose up -d
+#
+# Start with a secret manager (example: Doppler ephemeral FIFO mounted at relay.env):
+#   doppler run --mount relay.env --format env-no-quotes -- docker compose up -d
+services:
+  relay:
+    image: poolfuse/relay:2.5.1
+    restart: unless-stopped
+    user: "1000:1000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8787:8787"
+    env_file:
+      - ./relay.env
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8787"
+      RELAY_DB_PATH: /data/relay.sqlite
+      RELAY_PACK_FILE: /data/pack.json
+      # Uncomment when mounting a file secret via the `secrets:` block below:
+      # CLOUD_API_TOKEN_FILE: /run/secrets/provider_token
+    volumes:
+      - ./pack.json:/data/pack.json:ro
+      - relay-state:/data
+    # secrets:
+    #   - provider_token
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:'+(process.env.PORT||8787)+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+# secrets:
+#   provider_token:
+#     file: ./secrets/provider-token
+
+volumes:
+  relay-state:

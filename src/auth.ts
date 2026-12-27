@@ -28,9 +28,120 @@ export type SecretEnv = {
   CLOUD_API_TOKEN_STORE?: { get(): Promise<string> };
 };
 
-const secretNamePattern = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+export const secretNamePattern = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 const maxSecrets = 32;
-const maxSecretLength = 16 * 1024;
+export const maxSecretLength = 16 * 1024;
+
+/**
+ * Lowercase pack slots mapped to uppercase env names for secret managers that only
+ * permit uppercase keys (Doppler, 1Password, Kubernetes). Exact keys in
+ * `CLOUD_API_SECRETS` always win first.
+ */
+export const lowercaseSlotAliases: Readonly<Record<string, string>> = Object.freeze({
+  apikey: 'CLOUD_API_APIKEY',
+  keystone: 'CLOUD_API_KEYSTONE',
+});
+
+const deniedSecretPrefixes = [
+  'POOLFUSE_',
+  'MONOVPS_',
+  'OPERATOR_',
+  'RELAY_',
+  'NODE_',
+  'NPM_',
+  'PNPM_',
+  'LC_',
+  'XDG_',
+  'SYSTEMD_',
+  // Secret-manager bootstrap and CI/registry credentials.
+  'DOPPLER_',
+  'OP_CONNECT_',
+  'INFISICAL_',
+  'SOPS_',
+] as const;
+
+const deniedSecretNames = new Set([
+  // Relay's own CLOUD_API_* config keys (never readable as a named slot).
+  'CLOUD_API_TOKEN',
+  'CLOUD_API_TOKEN_FILE',
+  'CLOUD_API_TOKEN_STORE',
+  'CLOUD_API_SECRETS',
+  'CLOUD_API_SECRETS_FILE',
+  'CLOUD_API_ORIGIN',
+  // Secret-manager and platform bootstrap tokens (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY stay allowed for aws pack).
+  'OP_SERVICE_ACCOUNT_TOKEN',
+  'VAULT_TOKEN',
+  'VAULT_ROLE_ID',
+  'VAULT_SECRET_ID',
+  'GITHUB_TOKEN',
+  'GH_TOKEN',
+  'NPM_TOKEN',
+  // Other Relay configuration variables.
+  'PROVIDER',
+  'ALLOWED_PLANS',
+  'ALLOWED_REGIONS',
+  'REQUIRED_LABEL',
+  'ACCOUNT_ORGANIZATION',
+  'SENTINEL_ID',
+  'HETZNER_SENTINEL_ID',
+  'TOKEN_ORIGIN',
+  'CATALOG_ORIGINS',
+  'LEASE_ONLY',
+  'LEASE_EXTENSIONS',
+  'LEASE_MIN_TTL_SECONDS',
+  'LEASE_MAX_TTL_SECONDS',
+  'MAX_PERSISTENT',
+  'MAX_LEASED',
+  'MAX_SERVERS',
+  'CREATES_PER_HOUR',
+  'MAX_VOLUMES',
+  'MAX_VOLUME_GB',
+  'MAX_HOURLY_MICRO_USD',
+  'ALLOW_CONSOLE',
+  'HOST',
+  'PORT',
+  // Standard OS and runtime internals.
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'PWD',
+  'OLDPWD',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'LANG',
+  'TZ',
+  'TERM',
+  'HOSTNAME',
+  'SHLVL',
+  'IFS',
+  'ENV',
+  'BASH_ENV',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'DYLD_LIBRARY_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'UV_THREADPOOL_SIZE',
+  'CREDENTIALS_DIRECTORY',
+  'INVOCATION_ID',
+  'JOURNAL_STREAM',
+  'SYSTEMD_EXEC_PID',
+]);
+
+/** Fixed deny-list no pack may ever read via flat env, `*_FILE`, or named secret slots. */
+export function isDeniedSecretEnvName(name: string): boolean {
+  const upper = name.toUpperCase();
+  if (deniedSecretNames.has(upper)) return true;
+  return deniedSecretPrefixes.some((prefix) => upper.startsWith(prefix));
+}
 
 /** Parse and validate the named secret map once per read; a malformed map fails closed. */
 export function parseSecrets(value: string | undefined): Record<string, string> {
@@ -56,29 +167,96 @@ export function parseSecrets(value: string | undefined): Record<string, string> 
 }
 
 /**
- * The named secrets this relay holds. `token` keeps accepting the 1.x `CLOUD_API_TOKEN`
- * (inline or from the token store) so an existing relay upgrades without a config change.
+ * The named secrets this relay holds. Precedence per slot:
+ * 1. Exact slot in `CLOUD_API_SECRETS` JSON map;
+ * 2. For `token`, `CLOUD_API_TOKEN_STORE` or `CLOUD_API_TOKEN` (lazily backed by
+ *    `CLOUD_API_TOKEN_FILE` on Node);
+ * 3. For any other slot declared by the active pack, a flat string env var with the
+ *    slot name (plus `CLOUD_API_APIKEY` / `CLOUD_API_KEYSTONE` for lowercase `apikey`
+ *    / `keystone` slots), subject to the fixed deny-list.
  */
 export class SecretStore {
   private parsed: Record<string, string> | undefined;
+  private parsedRaw: string | undefined;
 
-  constructor(private readonly env: SecretEnv) {}
+  constructor(
+    private readonly env: SecretEnv,
+    private readonly allowedSlots?: () => ReadonlySet<string> | null,
+  ) {}
+
+  /** Scope flat-env slot lookup to one pack while sharing the live env wrapper. */
+  forPack(pack: PolicyPack): SecretStore {
+    const allowed = new Set(SecretStore.names(pack));
+    return new SecretStore(this.env, () => allowed);
+  }
 
   private map() {
-    this.parsed ??= parseSecrets(this.env.CLOUD_API_SECRETS);
+    let raw: unknown;
+    try {
+      raw = this.env.CLOUD_API_SECRETS;
+    } catch {
+      throw new ProviderAuthError('provider_credentials');
+    }
+    if (raw !== undefined && typeof raw !== 'string')
+      throw new ProviderAuthError('provider_credentials');
+    if (this.parsed === undefined || this.parsedRaw !== raw) {
+      const next = parseSecrets(raw);
+      this.parsedRaw = raw;
+      this.parsed = next;
+    }
     return this.parsed;
   }
 
+  private flatEnv(name: string): string | undefined {
+    const allowed = this.allowedSlots?.() ?? null;
+    if (!allowed || !allowed.has(name)) return undefined;
+    const candidates = Object.hasOwn(lowercaseSlotAliases, name)
+      ? [name, lowercaseSlotAliases[name]!]
+      : [name];
+    const env = this.env as Record<string, unknown>;
+    for (const candidate of candidates) {
+      if (isDeniedSecretEnvName(candidate)) continue;
+      if (!Object.hasOwn(env, candidate)) continue;
+      let raw: unknown;
+      try {
+        raw = env[candidate];
+      } catch {
+        throw new ProviderAuthError('provider_credentials');
+      }
+      // On Cloudflare Workers, `env` also holds KV, DO, and SecretStore object bindings.
+      if (typeof raw !== 'string') continue;
+      const trimmed = raw.trim();
+      if (trimmed.length > 0 && trimmed.length <= maxSecretLength) return trimmed;
+    }
+    return undefined;
+  }
+
   async get(name: string): Promise<string> {
-    if (!secretNamePattern.test(name)) throw new ProviderAuthError('provider_credentials');
+    if (!secretNamePattern.test(name) || isDeniedSecretEnvName(name))
+      throw new ProviderAuthError('provider_credentials');
     const value = this.map()[name];
     if (value !== undefined) return value;
     if (name === 'token') {
-      const token = this.env.CLOUD_API_TOKEN_STORE
-        ? await this.env.CLOUD_API_TOKEN_STORE.get()
-        : this.env.CLOUD_API_TOKEN;
-      if (token) return token;
+      if (this.env.CLOUD_API_TOKEN_STORE) {
+        const token = await this.env.CLOUD_API_TOKEN_STORE.get();
+        if (typeof token === 'string' && token.length > 0 && token.length <= maxSecretLength)
+          return token;
+        throw new ProviderAuthError('provider_credentials');
+      }
+      let raw: unknown;
+      try {
+        raw = this.env.CLOUD_API_TOKEN;
+      } catch {
+        throw new ProviderAuthError('provider_credentials');
+      }
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (trimmed.length > 0 && trimmed.length <= maxSecretLength) return trimmed;
+      }
+      throw new ProviderAuthError('provider_credentials');
     }
+    const flat = this.flatEnv(name);
+    if (flat !== undefined) return flat;
     throw new ProviderAuthError('provider_credentials');
   }
 
@@ -471,12 +649,37 @@ export async function invalidateToken(auth: AuthConfig, deps: AuthDependencies):
   if (key !== null) deps.tokens.clear(key);
 }
 
+async function jwtTokenKey(
+  auth: Extract<AuthConfig, { kind: 'oauth-jwt-exchange' }>,
+  deps: AuthDependencies,
+  pack: string,
+): Promise<string> {
+  const raw = await deps.secrets.get(auth.serviceAccount);
+  const digest = hex(await crypto.subtle.digest('SHA-256', encoder.encode(raw)));
+  return [auth.kind, pack, auth.tokenUrl, digest, auth.scope ?? '', auth.audience ?? ''].join('|');
+}
+
+async function clientCredentialsTokenKey(
+  auth: Extract<AuthConfig, { kind: 'oauth-client-credentials' }>,
+  deps: AuthDependencies,
+  pack: string,
+): Promise<string> {
+  const id = await deps.secrets.get(auth.clientId);
+  const secret = await deps.secrets.get(auth.clientSecret);
+  const digest = hex(
+    await crypto.subtle.digest('SHA-256', encoder.encode(JSON.stringify([id, secret]))),
+  );
+  return [auth.kind, pack, auth.tokenUrl, digest, auth.scope ?? ''].join('|');
+}
+
 function tokenKey(auth: AuthConfig, deps: AuthDependencies): string | Promise<string> | null {
   const pack = deps.packHash ?? '';
   if (auth.kind === 'oauth-jwt-exchange')
-    return [auth.kind, pack, auth.tokenUrl, auth.serviceAccount, auth.scope ?? '', auth.audience ?? ''].join('|');
+    // Digest the raw service-account JSON so rotating the credential forces a fresh exchange.
+    return jwtTokenKey(auth, deps, pack);
   if (auth.kind === 'oauth-client-credentials')
-    return [auth.kind, pack, auth.tokenUrl, auth.clientId, auth.scope ?? ''].join('|');
+    // Digest the encoded [clientId, clientSecret] pair so rotating either forces a fresh exchange.
+    return clientCredentialsTokenKey(auth, deps, pack);
   if (auth.kind === 'apikey-exchange')
     // The slot name is not the credential: a rotated key in the same slot, or a second
     // SecretStore sharing one cache, would be served the previous key's token until it
@@ -1024,7 +1227,7 @@ function keystoneBody(grant: KeystoneGrant): Record<string, unknown> {
  * A cached Keystone session: the subject token plus, when the pack follows the catalog, the
  * address of every API the token grants. An application credential authenticates no user
  * (Keystone answers `user: null`), so one entry holds only the addresses a **route** can be
- * joined onto — never the token, which the cache value already carries.
+ * joined onto (never the token, which the cache value already carries).
  */
 
 type KeystoneSession = {
@@ -1227,7 +1430,7 @@ function catalogEndpoint(
 
 /**
  * The catalog addresses a request may be joined onto: the `serviceType` endpoint every
- * route falls back to, and — for a pack that declares `serviceEndpoints` — each declared
+ * route falls back to, and (for a pack that declares `serviceEndpoints`) each declared
  * service's own endpoint, keyed by its route prefixes (longest first).
  */
 function catalogAddresses(

@@ -278,7 +278,7 @@ test('signs lease routes, reserves and schedules before POST, and runs a repeate
   const worker = await fixture(t);
   const input = createBody();
   const info = await worker.info();
-  assert.equal(info.data.version, '2.5.0');
+  assert.equal(info.data.version, '2.5.1');
   // The lease bound is a capability header, not a field of the signed body.
   assert.equal(info.headers.get('x-monovps-lease-max-ttl-seconds'), '2592000');
   assert.equal(info.data.leaseMaxTtlSeconds, undefined);
@@ -579,7 +579,7 @@ test('retrying a revoked token stays overdue and keeps retrying, never parked fo
   }
   assert.equal((await health(worker)).lastReaperError, 'provider_delete_credentials');
   const status = await health(worker);
-  assert.equal(status.protocol, '2.5.0');
+  assert.equal(status.protocol, '2.5.1');
   assert.equal(status.active, 0);
   assert.equal(status.deleting, 1);
   assert.equal(status.needsAttention, 0);
@@ -590,7 +590,7 @@ test('a server the lease cannot prove is its own is the one lease parked for a p
   const input = { ...createBody('c'), ttlSeconds: 1 };
   assert.equal((await worker.send('POST', routes, input)).status, 201);
   // The server was never proven this lease's own (its create answer was never followed to
-  // an `active` row), so its live marker decides — and it carries none.
+  // an `active` row), so its live marker decides, and it carries none.
   await worker.control.query('UPDATE leases SET serverProven = 0, state = ? WHERE leaseId = ?', 'creating', input.leaseId);
   worker.native.server = { ...worker.native.server, labels: {} };
   await due(worker, input, Date.now() - 1);

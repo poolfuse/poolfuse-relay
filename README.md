@@ -41,7 +41,7 @@ deleting after PoolFuse is unreachable. Three properties make that true:
   every mutating request (so an evicted Durable Object never restarts it at zero) and
   survives a restart. Set `RELAY_DAILY_SQL_WRITE_LIMIT` to your plan's ceiling: `100000`
   is the Workers Free default, Workers Paid raises it (for example `5000000`). The
-  breaker cannot be disabled — `0`, `off`, `unlimited` or any value below `100` is
+  breaker cannot be disabled: `0`, `off`, `unlimited` or any value below `100` is
   refused at startup, because the reserved 20% is what keeps deletion working. Current
   usage is in the lease health response as `dailyWritesUsed`, `dailyWriteLimit`,
   `dailyWriteBudgetTripped` and `dailyWriteResetsAt`.
@@ -100,7 +100,8 @@ values into the Cloudflare dashboard or use the checked-in
    identity sentinel does not match its environment.
 3. Set `ALLOWED_PLANS` (comma-separated native plan identifiers), `ALLOWED_REGIONS`
    (comma-separated native region identifiers), `REQUIRED_LABEL` (defaults to
-   `managed-by=monovps`), and the caps: `MAX_PERSISTENT` (non-lease servers,
+   `managed-by=monovps`, the internal ownership marker required by PoolFuse's relay wire
+   contract; do not rename it), and the caps: `MAX_PERSISTENT` (non-lease servers,
    0–100, default 0 while lease-only is on and 3 when it is off), `MAX_LEASED`
    (leases alive at once, 0–100, default 10), `CREATES_PER_HOUR` (rolling
    60-minute create budget for servers, leases, volumes and keys, 1–1000,
@@ -126,7 +127,18 @@ values into the Cloudflare dashboard or use the checked-in
      `{"AWS_ACCESS_KEY_ID":"…","AWS_SECRET_ACCESS_KEY":"…"}`. The setup screen
      lists the exact names with empty values to fill in. This covers request
      signing with a second secret, a session token, an OpenStack login, and a
-     Google service-account JSON key.
+     Google service-account JSON key;
+   - flat environment variables matching the slot names declared by the active pack
+     (for example `EXOSCALE_API_KEY` + `EXOSCALE_API_SECRET`, `SCW_SECRET_KEY`, or
+     `BRIGHTBOX_CLIENT_ID` + `BRIGHTBOX_CLIENT_SECRET`), which works directly with
+     `doppler run`, `op run`, `infisical run`, `sops exec-env`, and Cloudflare Worker
+     secret syncing. For lowercase pack slots `apikey` and `keystone`, the uppercase
+     aliases `CLOUD_API_APIKEY` and `CLOUD_API_KEYSTONE` are also accepted.
+     `CLOUD_API_SECRETS` always takes precedence over flat variables. A fixed deny-list
+     blocks `POOLFUSE_*`, `MONOVPS_*`, `OPERATOR_*`, `RELAY_*`, the Relay's own
+     `CLOUD_API_*` config keys, and standard OS/Node internals from ever being read by
+     any pack. On Workers, only non-blank string values are accepted (non-string
+     bindings are ignored).
 
    The values are entered only into your own relay and are never sent to
    PoolFuse. A missing named slot fails closed. To use Cloudflare Secrets Store,
@@ -247,8 +259,8 @@ The reap lists the provider inventory through the installed pack. It deletes a s
 when it can prove the server is this relay's own: the lease is in this relay's ledger, or
 the server carries this relay's `mcbp-relay=<info key id, at most 63 characters>` marker,
 which every lease create has carried since 2.2.0. A row with only the global
-`mcbp-lease` marker — another
-relay's server on the same cloud account, or a server created before the marker existed —
+`mcbp-lease` marker (another
+relay's server on the same cloud account, or a server created before the marker existed)
 is **reported as `unproven` and left untouched**; it is never guessed into ownership. A
 pack-declared cascade dependency that the relay can neither prove it owns nor adopt (for
 example a Primary IP with `auto_delete: false` attached to a server whose ledger entry was
@@ -288,9 +300,16 @@ variables: `PROVIDER`, `CLOUD_API_ORIGIN`, `RELAY_PACK` or `RELAY_PACK_FILE`,
 `ALLOWED_PLANS`, `ALLOWED_REGIONS`, `MAX_PERSISTENT`, `MAX_LEASED`,
 `CREATES_PER_HOUR`, `REQUIRED_LABEL`, `POOLFUSE_PUBLIC_KEY`, `POOLFUSE_CONNECTION_ID`,
 the provider credentials in `CLOUD_API_SECRETS` (a JSON object of named
-secrets, or a file named by `CLOUD_API_SECRETS_FILE`) or, for a single token,
-`CLOUD_API_TOKEN` or `CLOUD_API_TOKEN_FILE`, and `SENTINEL_ID` when the pack
-requires one. Optional
+secrets, or a file named by `CLOUD_API_SECRETS_FILE`), flat environment variables
+matching the active pack's declared slots (or `<SLOT>_FILE`, plus `CLOUD_API_APIKEY` /
+`CLOUD_API_KEYSTONE` and their `*_FILE` variants for lowercase `apikey` / `keystone`
+slots), or, for a single token, `CLOUD_API_TOKEN` or `CLOUD_API_TOKEN_FILE`, and
+`SENTINEL_ID` when the pack requires one. File variants also work for
+`POOLFUSE_PUBLIC_KEY_FILE`, `POOLFUSE_CONNECTION_ID_FILE`, and
+`POOLFUSE_RELAY_EMERGENCY_TOKEN_FILE` (plus legacy aliases). Every `*_FILE` secret is
+re-read lazily on use without restarting the container; if a file becomes transiently
+empty, unreadable, or invalid during atomic rotation, the relay keeps the last known
+good value. Optional
 settings are `LEASE_MIN_TTL_SECONDS`, `LEASE_MAX_TTL_SECONDS`, `LEASE_ONLY` (default
 `true`), `MAX_VOLUMES`, `MAX_VOLUME_GB`, `MAX_HOURLY_MICRO_USD`, `ALLOW_CONSOLE`,
 `POOLFUSE_RELAY_EMERGENCY_TOKEN` (local only; the legacy `OPERATOR_EMERGENCY_TOKEN` and `MONOVPS_RELAY_EMERGENCY_TOKEN` names are still read; see [emergency teardown](#emergency-teardown-local)),
@@ -302,31 +321,121 @@ Start the container with a state volume and either an environment secret or a fi
 secret mounted read-only:
 
 ```sh
-# One line from any machine with Docker; the token stays in your own relay.env.
-docker build -t poolfuse/relay https://github.com/poolfuse/poolfuse-relay.git \
-  && docker run -d --name poolfuse-relay --restart unless-stopped -p 8787:8787 \
-       --env-file relay.env -v poolfuse-relay-state:/data poolfuse/relay
+# Run the published image directly; keep settings in your own relay.env.
+docker run -d --name poolfuse-relay --restart unless-stopped -p 8787:8787 \
+  --env-file relay.env -v poolfuse-relay-state:/data \
+  -v "$PWD/pack.json:/data/pack.json:ro" poolfuse/relay:2.5.1
 ```
 
 To build the container from a checkout instead:
 
 ```sh
-docker build -t poolfuse/relay .
+docker build -t poolfuse/relay:2.5.1 .
 
 docker run -d --name relay --restart unless-stopped -p 8787:8787 \
-  --env-file relay.env -v relay-state:/data poolfuse-relay
+  --env-file relay.env -v relay-state:/data \
+  -v "$PWD/pack.json:/data/pack.json:ro" poolfuse/relay:2.5.1
 ```
 
-`relay.env` holds the settings above plus `RELAY_DB_PATH=/data/relay.sqlite`. For a
-file secret, mount it read-only and point `CLOUD_API_TOKEN_FILE` (or
-`CLOUD_API_SECRETS_FILE` for a named-secret JSON object) at the mounted path; the file
-is read once at start and never written to the database.
+Or use the included [`docker-compose.yml`](docker-compose.yml) with `./pack.json` and
+`./relay.env`.
+
+`relay.env` holds non-secret settings plus `RELAY_DB_PATH=/data/relay.sqlite`. Do not
+commit `relay.env` or any `*.env` file (they are ignored in `.gitignore`). For a file
+secret, mount the **parent secrets directory** read-only inside the container (not a
+single-file bind mount, because Docker single-file bind mounts pin the host inode and
+miss atomic `mv` replacements) and point `CLOUD_API_TOKEN_FILE` (or
+`CLOUD_API_SECRETS_FILE` for a named-secret JSON object, or `<SLOT>_FILE` for a flat
+pack slot) at the **container** path `/run/secrets/provider-token`; the file is read
+lazily when accessed (never written to the database), so rotating the mounted file
+takes effect on the next request without restarting the container.
 
 ```sh
 docker run -d --name relay --restart unless-stopped -p 8787:8787 \
   --env-file relay.env -v relay-state:/data \
-  -v "$RELAY_TOKEN_FILE:/run/secrets/provider-token:ro" \
-  -e CLOUD_API_TOKEN_FILE="$RELAY_TOKEN_FILE" poolfuse-relay
+  -v "$PWD/pack.json:/data/pack.json:ro" \
+  -v /etc/poolfuse-secrets:/run/secrets:ro \
+  -e CLOUD_API_TOKEN_FILE=/run/secrets/provider-token poolfuse/relay:2.5.1
+```
+
+### Secret-manager pull recipes
+
+Prefer injecting secrets at runtime from a secret manager instead of storing plaintext
+tokens on disk. Multi-slot packs accept flat env names directly (and lowercase slots
+`apikey` / `keystone` accept `CLOUD_API_APIKEY` / `CLOUD_API_KEYSTONE`).
+
+**Doppler (`doppler run` and Cloudflare Workers sync):**
+
+```sh
+# Self-hosted Docker Compose (ephemeral FIFO; forwards every Doppler variable including
+# custom provider pack slots without writing secrets to persistent disk or clobbering relay.env)
+doppler run --mount relay.env --format env-no-quotes -- docker compose up -d
+
+# Self-hosted Docker (flat shell env injection)
+doppler run -- docker run -d --name relay --restart unless-stopped -p 8787:8787 \
+  -v relay-state:/data -v "$PWD/pack.json:/data/pack.json:ro" \
+  -e PROVIDER -e CLOUD_API_ORIGIN -e ALLOWED_PLANS -e ALLOWED_REGIONS \
+  -e REQUIRED_LABEL -e POOLFUSE_PUBLIC_KEY -e POOLFUSE_CONNECTION_ID \
+  -e CLOUD_API_TOKEN poolfuse/relay:2.5.1
+
+# Single executable
+doppler run -- ./dist/poolfuse-relay-linux-x64
+
+# Cloudflare Workers: enable Doppler's Cloudflare Workers integration to sync
+# CLOUD_API_TOKEN (or flat slot names like SCW_SECRET_KEY, EXOSCALE_API_KEY,
+# EXOSCALE_API_SECRET, CLOUD_API_APIKEY) plus POOLFUSE_PUBLIC_KEY and
+# POOLFUSE_RELAY_EMERGENCY_TOKEN directly into your Worker secrets.
+```
+
+**1Password (`op run`):**
+
+```sh
+# In relay.env.tpl, reference vault entries such as:
+#   CLOUD_API_TOKEN=op://infra/poolfuse-relay/token
+op run --env-file=relay.env.tpl -- ./dist/poolfuse-relay-linux-x64
+```
+
+**Infisical (`infisical run`):**
+
+```sh
+infisical run --env=prod -- ./dist/poolfuse-relay-linux-x64
+```
+
+**Docker / Kubernetes `*_FILE` mounts (lazy reload, no restart):**
+
+```yaml
+# Mount Secret files read-only at /run/secrets/* and point *_FILE env vars at them.
+env:
+  - name: CLOUD_API_TOKEN_FILE
+    value: /run/secrets/provider-token
+  - name: POOLFUSE_PUBLIC_KEY_FILE
+    value: /run/secrets/poolfuse-public-key
+  - name: POOLFUSE_CONNECTION_ID_FILE
+    value: /run/secrets/poolfuse-connection-id
+  - name: POOLFUSE_RELAY_EMERGENCY_TOKEN_FILE
+    value: /run/secrets/emergency-token
+volumeMounts:
+  - name: relay-secrets
+    mountPath: /run/secrets
+    readOnly: true
+```
+
+**SOPS (`sops exec-env`):**
+
+```sh
+sops exec-env secrets.enc.env './dist/poolfuse-relay-linux-x64'
+```
+
+**`systemd LoadCredential=`:**
+
+```ini
+[Service]
+EnvironmentFile=/etc/poolfuse-relay/relay.env
+LoadCredential=provider_token:/etc/poolfuse-relay/provider-token
+LoadCredential=emergency_token:/etc/poolfuse-relay/emergency-token
+Environment=CLOUD_API_TOKEN_FILE=%d/provider_token
+Environment=POOLFUSE_RELAY_EMERGENCY_TOKEN_FILE=%d/emergency_token
+ExecStart=/usr/local/bin/poolfuse-relay
 ```
 
 The image runs as the unprivileged `node` user, listens on port 8787 and declares a

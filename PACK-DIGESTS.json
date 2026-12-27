@@ -19,8 +19,8 @@
     },
     {
       "id": "brightbox",
-      "version": "1.1.0",
-      "sha256": "80d25c502962a59d91a3eb07106c23c366713daed53a51acf9a54e833494c848",
+      "version": "1.2.0",
+      "sha256": "72570d7a3c4a07ffbc2c611debbb066a836d6067ab8d7acb07402caf6f2f9680",
       "origins": ["https://api.gb1.brightbox.com"]
     },
     {
@@ -177,8 +177,8 @@
     },
     {
       "id": "scaleway",
-      "version": "1.3.0",
-      "sha256": "e33c547c4a28e38a4d5be87a7b46fe9c440cb419a17bbab7f7a238a5831c0f9d",
+      "version": "1.4.0",
+      "sha256": "70589f71f0c5dc52c3d90d10c6c8adbb13ac887db44c12e0d289557f573a6ac1",
       "origins": ["https://api.scaleway.com"]
     },
     {

@@ -1,5 +1,38 @@
 # Changelog
 
+## 2.5.1
+
+- **Flat secret-manager env support.** `SecretStore.get()` falls back to flat string
+  environment variables for slots declared by the active pack (for example
+  `EXOSCALE_API_KEY`, `EXOSCALE_API_SECRET`, `SCW_SECRET_KEY`, `BRIGHTBOX_CLIENT_ID`,
+  `BRIGHTBOX_CLIENT_SECRET`), after `CLOUD_API_SECRETS` and `CLOUD_API_TOKEN` /
+  `CLOUD_API_TOKEN_STORE` (`token` slot). Lowercase pack slots `apikey` and `keystone`
+  also accept `CLOUD_API_APIKEY` and `CLOUD_API_KEYSTONE`. A fixed deny-list refuses
+  `POOLFUSE_*`, `MONOVPS_*`, `OPERATOR_*`, `RELAY_*`, the Relay's own `CLOUD_API_*`
+  config keys, secret-manager bootstrap tokens (`DOPPLER_*`, `OP_SERVICE_ACCOUNT_TOKEN`,
+  `OP_CONNECT_*`, `INFISICAL_*`, `VAULT_TOKEN`, `VAULT_ROLE_ID`, `VAULT_SECRET_ID`,
+  `SOPS_*`, `GITHUB_TOKEN`, `GH_TOKEN`, `NPM_TOKEN`), and OS/Node internals for every
+  pack. Non-string Worker bindings are ignored.
+- **Lazy `*_FILE` secret reads & digest-keyed OAuth caches.** Node runtime supports
+  `POOLFUSE_PUBLIC_KEY_FILE`, `POOLFUSE_CONNECTION_ID_FILE`,
+  `POOLFUSE_RELAY_EMERGENCY_TOKEN_FILE` (plus legacy aliases), `CLOUD_API_TOKEN_FILE`,
+  `CLOUD_API_SECRETS_FILE`, and `<SLOT>_FILE` (including `CLOUD_API_APIKEY_FILE` and
+  `CLOUD_API_KEYSTONE_FILE`). Files are re-read lazily on use; if a mounted file is
+  transiently empty, unreadable, or invalid (including truncated JSON for a JSON-object
+  slot) during atomic rotation, the last known good value is kept. `oauth-client-credentials`
+  and `oauth-jwt-exchange` now key `AccessTokenCache` by secret SHA-256 digest alongside
+  `apikey-exchange` and `keystone-v3`. Explicitly configured files fail fast on initial
+  boot when missing, empty, or invalid; a broken or missing pack never blocks the SQLite
+  reaper from starting and reaping overdue leases.
+- **Log sanitization.** `node/server.mjs` and `node/sqlite-storage.mjs` emit bounded
+  `{ error, code }` objects instead of raw `error.message` strings.
+- **Docs, `.gitignore`, and Compose.** Added `docker-compose.yml`, ignored `relay.env` and
+  `*.env`, fixed the `poolfuse/relay:2.5.1` image name and container
+  `CLOUD_API_TOKEN_FILE=/run/secrets/provider-token` path in `README.md`, clarified
+  `REQUIRED_LABEL=managed-by=monovps`, and added Doppler, 1Password, Infisical,
+  Docker/Kubernetes `*_FILE`, SOPS, and `systemd LoadCredential=` recipes.
+- All `2.5.0` packs remain 100% compatible without re-generation.
+
 ## 2.5.0
 
 **Release order.** Publish Relay 2.5.0 FIRST, then deploy the PoolFuse API that ships the packs
@@ -233,9 +266,9 @@ existing pack unchanged while the API is still old. The other order hands a 2.4.
 
 - Pack rule `relayMarkerValueMax` is new in 2.2.0 and requires relay `>= 2.2.0`: the
   relay's `rules` object is strict, so a 2.1.0 relay rejects a pack carrying it with
-  `503 relay_pack_invalid`. The shipped Hetzner and DigitalOcean packs leave it unset —
-  the relay already truncates its identity to 63 characters by default, which is the
-  cap both providers accept — so a pack applied during a rolling upgrade keeps working
+  `503 relay_pack_invalid`. The shipped Hetzner and DigitalOcean packs leave it unset
+  (the relay already truncates its identity to 63 characters by default, which is the
+  cap both providers accept), so a pack applied during a rolling upgrade keeps working
   on an older relay. Only set it for a provider whose native limit is smaller than 63.
 - Set `LEASE_ONLY=false` before upgrading a relay that manages persistent servers.
   After an upgrade with `LEASE_ONLY` unset, the relay is lease-only and native reads

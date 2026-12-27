@@ -189,11 +189,14 @@ export interface RelayEnv {
 
 type EnvVars = object;
 
-/** Read each name in order and return the first non-blank value. */
+/** Read each name in order and return the first non-blank string value. */
 export function envValue(env: EnvVars, ...names: string[]) {
-  const record = env as Record<string, string | undefined>;
+  const record = env as Record<string, unknown>;
   for (const name of names) {
-    const value = record[name]?.trim();
+    if (!Object.hasOwn(record, name)) continue;
+    const raw = record[name];
+    if (typeof raw !== 'string') continue;
+    const value = raw.trim();
     if (value) return value;
   }
   return '';
@@ -518,7 +521,7 @@ const NONCE_RETENTION_MS = 10 * 60_000;
  * in-memory entry keeps a nonce rejected for 60 seconds of accepted clock skew and then
  * `NONCE_RETENTION_MS` more. Once more than 4096 live nonces have been seen, the oldest
  * is evicted to keep memory bounded, which means only a replay older than the newest 4096
- * reads could be admitted again — the same documented risk class as an eviction.
+ * reads could be admitted again (the same documented risk class as an eviction).
  */
 export class ReadNonceWindow {
   private readonly seen = new Map<string, number>();
@@ -885,7 +888,9 @@ export class RelayCore implements RelayDispatcher {
     this.sql.exec('CREATE TABLE IF NOT EXISTS actions_owned (id TEXT PRIMARY KEY)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS primary_ips_owned (id TEXT PRIMARY KEY)');
     this.packs = new PackStore(this.storage);
-    this.secrets = new SecretStore(env);
+    this.secrets = new SecretStore(env, () =>
+      this.loaded ? new Set(SecretStore.names(this.loaded.pack)) : null,
+    );
     // A malformed origin policy is a deployment fault: fail closed, never fall back.
     this.origins = originPolicy(env);
     this.ready = this.installPack();
@@ -1458,7 +1463,7 @@ export class RelayCore implements RelayDispatcher {
     }
     const auth = packAuth(pack);
     const dependencies: AuthDependencies = {
-      secrets: this.secrets,
+      secrets: this.secrets.forPack(pack),
       tokens: this.tokens,
       origins: this.origins,
       packHash: this.loaded?.hash ?? '',
@@ -1466,7 +1471,7 @@ export class RelayCore implements RelayDispatcher {
     // The exact address this request reaches, decided once and shared by every send: a
     // catalog-following credential signs the joined address (so the signature covers the
     // bytes that are sent) and the transport re-checks that same address. Every relay
-    // forward — an authored route, a create follow-up read, a 404 absence check — goes
+    // forward (an authored route, a create follow-up read, a 404 absence check) goes
     // through here, so none of them re-derives an origin of its own.
     let address: URL | null = null;
     const sign = async () => {
@@ -1530,7 +1535,7 @@ export class RelayCore implements RelayDispatcher {
     // An exchanged token can be revoked before its advertised expiry, so one 401 retries
     // once with a fresh exchange. What bounds this today is the **structure**: it is one
     // `if`, not a loop, so the retry's own answer is never re-examined and a permanent 401
-    // costs two calls. `renewed` is belt-and-braces — it can only ever be false here — kept
+    // costs two calls. `renewed` is belt-and-braces (it can only ever be false here), kept
     // so a future edit that wraps this in a loop still cannot renew without bound.
     if (
       !renewed &&
@@ -1870,7 +1875,7 @@ export class RelayCore implements RelayDispatcher {
     }
     // A non-template pack names the native image row under `imageRoot`; absent one, the
     // row is the document's `image` member (the REST `{ image }` and the normalized
-    // query-API answer), so `''` — the document itself — stays an explicit choice.
+    // query-API answer), so `''` (the document itself) stays an explicit choice.
     const payload = await response.json<Json>();
     const image = record(
       config.imageRoot != null ? pointer(payload, config.imageRoot) : (record(payload)?.image as Json),
@@ -2823,7 +2828,7 @@ export class RelayCore implements RelayDispatcher {
           packAuth(this.pack()),
           { method: 'GET', url: this.url('/'), body: '', contentType: 'application/json' },
           {
-            secrets: this.secrets,
+            secrets: this.secrets.forPack(this.pack()),
             tokens: this.tokens,
             origins: this.origins,
             packHash: this.loaded?.hash ?? '',

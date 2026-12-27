@@ -1,4 +1,4 @@
-export const version = '2.5.0';
+export const version = '2.5.1';
 /** The signed-request/`configHash` protocol revision. Independent of the release version. */
 export const protocolVersion = '2';
 export const windowMs = 60_000;

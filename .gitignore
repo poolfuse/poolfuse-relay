@@ -2,5 +2,7 @@ node_modules/
 .wrangler/
 .dev.vars
 .env
+relay.env
+*.env
 dist/
 relay-data/
